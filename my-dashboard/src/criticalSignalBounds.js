@@ -1,107 +1,58 @@
-// ---------------------------------------------------------------
-// criticalSignalBounds.js
-// ---------------------------------------------------------------
-// "System critical signals" per spec: all commands/data received
-// from (1) motor controllers or converters, (2) the batteries,
-// and (3) the emergency braking system.
-//
-// This module is the single source of truth for what "acceptable"
-// means for each of those signals, and exposes one function —
-// checkCriticalSignals() — that the prototype itself runs on every
-// telemetry update to decide whether to force EMERGENCY + open SDC.
-// It does NOT depend on any UI trigger being pressed; it's a pure
-// function of the current values.
-//
-// TUNE THESE to your actual hardware limits — these are placeholder
-// bounds so the check has real numbers to compare against.
-// ---------------------------------------------------------------
-
 export const BOUNDS = {
-  // --- Battery (HV + LV) ---
-  packVoltage: { min: 250, max: 450 },
-  cellVoltage: { min: 2.5, max: 4.25 },
-  cellTemp: { min: -10, max: 60 },
-
-  // --- Motor controller / converter (propulsion + DC-link) ---
-  dcLinkVoltage: { min: 0, max: 60 },
-  driveCurrent: { min: -300, max: 300 },
+  rtdTemp: { min: -20, max: 120 },
+  lidarDistance: { min: 0.2, max: 50 },
+  imuAccel: { min: -30, max: 30 },
+  imuGyro: { min: -500, max: 500 },
+  pressure: { min: 80, max: 120 },
 };
 
-// Status-style signals: only these string values are "acceptable".
-// Anything else (FAULT, DISABLED, unknown, missing) is a violation.
-const OK_STATUS_VALUES = new Set(["READY", "ENABLED", "OK", "RETRACTED", "DEPLOYED"]);
+export const AXES = ["ax", "ay", "az", "gx", "gy", "gz"];
 
-function inBounds(value, { min, max }) {
-  return typeof value === "number" && !Number.isNaN(value) && value >= min && value <= max;
+export function outside(value, { min, max }) {
+  return !Number.isFinite(value) || value < min || value > max;
 }
 
-function isOkStatus(value) {
-  return OK_STATUS_VALUES.has(String(value).toUpperCase());
+export function readSignals(packet = {}, t = Date.now()) {
+  const readings = {};
+  function add(name, ...values) {
+    const value = values.find((v) => v !== undefined && v !== null);
+    if (value !== undefined) readings[name] = { v: value, t };
+  }
+  for (let i = 1; i <= 6; i++) {
+    add(`RTD Sensor ${i}`, packet.rtdTemps?.[i-1], packet[`rtd${i}`], packet[`rtdTemp${i}`]);
+  }
+  for (let i = 1; i <= 2; i++) {
+    add(`LiDAR Sensor ${i}`, packet.lidarDistances?.[i-1], packet[`lidar${i}`],
+      packet[`lidarDistance${i}`], i === 1 ? packet.lidarDistance : undefined);
+    add(`Hall Sensor ${i}`, packet[`hall${i}`]);
+  }
+  for (const axis of AXES) add(`IMU ${axis}`, packet.imu?.[axis], packet[axis]);
+  for (const field of ["roll", "pitch", "yaw", "position", "velocity"]) {
+    add(`IMU ${field}`, packet.imu?.[field]);
+  }
+  add("Pressure Sensor 1", packet.pressure1, packet.pressure);
+  return readings;
 }
 
-/**
- * Runs every system-critical signal against its bounds.
- * Returns { ok: boolean, violations: [{ signal, value, reason }] }.
- */
-export function checkCriticalSignals({
-  // Battery (HV)
-  packVoltage,
-  maxCellVoltage,
-  minCellVoltage,
-  maxCellTemp,
-  minCellTemp,
-  bmsStatus,
-  // Battery (LV)
-  lvpackVoltage,
-  lvmaxCellVoltage,
-  lvminCellVoltage,
-  lvmaxCellTemp,
-  lvminCellTemp,
-  lvbmsStatus,
-  // Motor controller / converter
-  dcLinkVoltage,
-  driveCurrent,
-  motorControllerStatus,
-  converterStatus,
-  // Emergency braking system
-  ebsStatus,
-} = {}) {
+export function boundsFor(signal) {
+  if (/^RTD Sensor [1-6]$/.test(signal)) return BOUNDS.rtdTemp;
+  if (/^LiDAR Sensor [12]$/.test(signal)) return BOUNDS.lidarDistance;
+  if (/^IMU a[xyz]$/.test(signal)) return BOUNDS.imuAccel;
+  if (/^IMU g[xyz]$/.test(signal)) return BOUNDS.imuGyro;
+  if (signal === "Pressure Sensor 1") return BOUNDS.pressure;
+}
+
+export function checkCriticalSignals(packet = {}, readings = readSignals(packet)) {
   const violations = [];
-
-  const check = (signal, value, bounds) => {
-    if (!inBounds(value, bounds)) {
-      violations.push({ signal, value, reason: `outside ${bounds.min}-${bounds.max}` });
-    }
-  };
-  const checkStatus = (signal, value) => {
-    if (!isOkStatus(value)) {
-      violations.push({ signal, value, reason: "non-nominal status" });
-    }
-  };
-
-  // Batteries
-  check("HV Pack Voltage", packVoltage, BOUNDS.packVoltage);
-  check("HV Max Cell Voltage", maxCellVoltage, BOUNDS.cellVoltage);
-  check("HV Min Cell Voltage", minCellVoltage, BOUNDS.cellVoltage);
-  check("HV Max Cell Temp", maxCellTemp, BOUNDS.cellTemp);
-  check("HV Min Cell Temp", minCellTemp, BOUNDS.cellTemp);
-  checkStatus("HV BMS Status", bmsStatus);
-
-  check("LV Pack Voltage", lvpackVoltage, BOUNDS.packVoltage);
-  check("LV Max Cell Voltage", lvmaxCellVoltage, BOUNDS.cellVoltage);
-  check("LV Min Cell Voltage", lvminCellVoltage, BOUNDS.cellVoltage);
-  check("LV Max Cell Temp", lvmaxCellTemp, BOUNDS.cellTemp);
-  check("LV Min Cell Temp", lvminCellTemp, BOUNDS.cellTemp);
-  checkStatus("LV BMS Status", lvbmsStatus);
-
-  // Motor controller / converter
-  check("DC-Link Voltage", dcLinkVoltage, BOUNDS.dcLinkVoltage);
-  check("Drive Current", driveCurrent, BOUNDS.driveCurrent);
-  checkStatus("Motor Controller", motorControllerStatus);
-  checkStatus("Converter", converterStatus);
-
-  // Emergency braking system
-  checkStatus("Emergency Braking System", ebsStatus);
-
-  return { ok: violations.length === 0, violations };
+  const warnings = [];
+  for (const [signal, { v: value }] of Object.entries(readings)) {
+    const bounds = boundsFor(signal);
+    if (!bounds || !outside(value, bounds)) continue;
+    const reason = Number.isFinite(value)
+      ? `outside ${bounds.min} to ${bounds.max}`
+      : "invalid numeric reading";
+    const issues = signal === "Pressure Sensor 1" ? warnings : violations;
+    issues.push({ signal, value, reason });
+  }
+  return { ok: violations.length === 0, violations, warnings };
 }

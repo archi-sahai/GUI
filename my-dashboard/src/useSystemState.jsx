@@ -1,30 +1,22 @@
-// TEMPORARY rebuild. The logic below is GUESSED from how App.jsx and
-// ControlCenter.jsx use the hook. It is NOT your original.
-export function useSystemState(raw) {
-  const latencyKeys = [
-    "estopLatencyMs", "elecLatencyMs", "propulsionLatencyMs",
-    "embeddedLatencyMs", "mechLatencyMs",
-  ];
-  const latencyFault = latencyKeys.some((k) => raw[k] > 100); // 100 ms limit from your App.jsx comments
+import { checkCriticalSignals } from "./criticalSignalBounds";
 
-  const sdcStatus = raw.sdcClosed ? "Closed" : "Open";
-  const ebsPosition = raw.ebsDeployed ? "Deployed" : "Retracted";
-  const hvcContactors = raw.hvEnabled ? "Closed" : "Open";
-  const hvCurrentSafe = true; // GUESS: placeholder, not a real safety check
-
+export function useSystemState(raw, liveReadings = {}) {
+  const criticalSignalResult = checkCriticalSignals({}, liveReadings);
+  const latencyFault = ["estopLatencyMs", "elecLatencyMs", "propulsionLatencyMs",
+    "embeddedLatencyMs", "mechLatencyMs"].some((key) => raw[key] > 100);
+  const condition = Number(raw.emergencyCondition);
+  const masterEmergency = Number.isInteger(condition) && condition >= 1 && condition <= 4;
   let currentState = "IDLE";
-  if (raw.emergencyStop) currentState = "EMERGENCY";
+  if (!criticalSignalResult.ok || masterEmergency || raw.emergencyStop || latencyFault) currentState = "EMERGENCY";
   else if (raw.maintenanceMode) currentState = "MAINTENANCE";
   else if (raw.hvEnabled) currentState = "HV ACTIVE";
 
   return {
-    ...raw,
-    currentState,
-    sdcStatus,
-    ebsPosition,
-    hvcContactors,
-    hvCurrentSafe,
-    latencyFault,
+    ...raw, currentState, criticalSignalResult, latencyFault,
+    sdcStatus: raw.sdcClosed ? "Closed" : "Open",
+    ebsPosition: raw.ebsDeployed ? "Deployed" : "Retracted",
+    hvcContactors: raw.hvEnabled ? "Closed" : "Open",
+    hvCurrentSafe: true, // Existing placeholder in the supplied temporary hook.
     systemFaults: raw.systemFaults ?? [],
   };
 }

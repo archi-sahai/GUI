@@ -7,7 +7,7 @@ import BatteryPanel from "./BatteryPanel";
 import LvBatteryPanel from "./LvBatteryPanel";
 import PropulsionPanel from "./PropulsionPanel";
 import CommHeartbeatPanel from "./Commonheartbeatpanel";
-import { Thermometer, ShieldCheck, Navigation } from "lucide-react";
+import { Thermometer, ShieldCheck, Navigation, ClipboardList } from "lucide-react";
 import ThemeToggle from "./ThemeToggle";
 import CommunicationStatus from "./CommunicationStatus";
 import SensorPanel from "./Sensorpanel";
@@ -16,7 +16,6 @@ import SensorPanel from "./Sensorpanel";
 // ---------------------------------------------------------------
 function TopNav() {
   const [now, setNow] = useState(new Date());
-  const [online, setOnline] = useState(true);
 
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000);
@@ -47,16 +46,6 @@ function TopNav() {
           SYNC OK
         </div>
         <ThemeToggle />
-
-        <button
-          onClick={() => setOnline((v) => !v)}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-xs font-mono cursor-pointer"
-        >
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${online ? "bg-emerald-400" : "bg-red-500"}`}
-          />
-          {online ? "ONLINE" : "OFFLINE"}
-        </button>
       </div>
     </div>
   );
@@ -71,6 +60,7 @@ function SystemStatus({
   ebsPosition = "Retracted",
   hvcContactors = "Closed",
   hvCurrentSafe = true,
+  emergencyCondition = 0, // 0 = none, 1-4 = telemetry, 5 = E-stop
   onStateChange,
 }) {
   const states = ["IDLE", "MAINTENANCE", "HV ACTIVE", "DEMO", "EMERGENCY"];
@@ -120,6 +110,16 @@ function SystemStatus({
             </button>
           );
         })}
+      </div>
+
+      <div
+        className={`mt-3 font-mono text-xs font-bold tracking-wide ${
+          emergencyCondition ? "text-red-400" : "text-slate-500"
+        }`}
+      >
+        {emergencyCondition
+          ? `Emergency Condition ${emergencyCondition}`
+          : "Emergency Condition: none"}
       </div>
 
       <div className="mt-4 pt-2.5 border-t border-slate-800/80 flex flex-col gap-1.5">
@@ -185,12 +185,22 @@ export default function ControlCenter({
   sensorsSimulated,   // NEW
   onToggleSensor, 
   brakingInProcess,    // NEW
+  events,              // event log entries
+  onClearLog,
+  onDownloadLog,
+  dataRate,            // { hz, ageMs } live data rate
 })  // (page) => void, "temps" | "integrity" | "imu" | "main"
  {
   const maxTemp = Array.isArray(sidebarData?.temps)
     ? Math.max(...sidebarData.temps.filter((v) => typeof v === "number"))
     : null;
   const velocity = sidebarData?.imu?.velocity;
+
+  // Event log summary for the Diagnostics button
+  const eventList = Array.isArray(events) ? events : [];
+  const recentCritical = eventList.some(
+    (e) => e.severity === "critical" && Date.now() - e.t < 5 * 60 * 1000
+  );
   const verdictColor = {
     PASS: "text-emerald-400",
     WARN: "text-amber-400",
@@ -213,6 +223,7 @@ export default function ControlCenter({
             ebsPosition={telemetry?.ebsPosition}
             hvcContactors={telemetry?.hvcContactors}
             hvCurrentSafe={telemetry?.hvCurrentSafe}
+            emergencyCondition={telemetry?.emergencyCondition}
             onStateChange={onStateChange}
           />
         </Panel>
@@ -255,7 +266,7 @@ export default function ControlCenter({
         </Panel>
 
         {/* Propulsion panel */}
-        <Panel title="Propulsion & DC-Link" span={4}>
+        <Panel title="Propulsion" span={4}>
           <PropulsionPanel telemetryData={telemetry} />
         </Panel>
 
@@ -274,7 +285,7 @@ export default function ControlCenter({
 
         {/* Diagnostics: each button opens a full page with a way back */}
         <Panel title="Diagnostics" span={12}>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
             {[
               {
                 id: "temps",
@@ -300,6 +311,15 @@ export default function ControlCenter({
                 summary:
                   typeof velocity === "number" ? `${velocity.toFixed(1)} m/s` : "NO DATA",
                 color: "text-slate-300",
+              },
+              {
+                id: "events",
+                label: "Event Log",
+                Icon: ClipboardList,
+                summary: recentCritical
+                  ? `${eventList.length} events · CRITICAL`
+                  : `${eventList.length} events`,
+                color: recentCritical ? "text-red-400" : "text-slate-300",
               },
             ].map(({ id, label, Icon, summary, color }) => (
               <button
