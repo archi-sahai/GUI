@@ -4,10 +4,12 @@ import { useSystemState } from "./useSystemState";
 import { useBmsSocket } from "./useBmsSocket";
 import DiagnosticsPage, { useHashPage, useSideRecorder } from "./Sidepages";
 import { SENSOR_GROUPS } from "./Sensorpanel";
+import { AXES, boundsFor, outside } from "./criticalSignalBounds";
 import { useEventLog, useConditionLog, useDataRate } from "./useEventLog";
 import "./theme.css";
 
 const LATENCY_LIMIT_MS = 100;
+const STALE_MS = 3000;
 const LATENCY_KEYS = [
   "estopLatencyMs",
   "elecLatencyMs",
@@ -16,24 +18,86 @@ const LATENCY_KEYS = [
   "mechLatencyMs",
 ];
 
+const TRACKED_SIGNALS = SENSOR_GROUPS.flatMap((group) =>
+  group.sensors.flatMap((def) =>
+    def.name === "IMU Sensor 1"
+      ? AXES.map((axis) => ({ name: `IMU ${axis}`, slave: group.slave }))
+      : [{ name: def.name, slave: group.slave }]
+  )
+);
+
 function App() {
   const [selectedState, setSelectedState] = useState(null);
   const [brakingInProcess, setBrakingInProcess] = useState(false);
   const [estopLatched, setEstopLatched] = useState(false);
   const [gateRequested, setGateRequested] = useState(null);
+  const [clockNow, setClockNow] = useState(Date.now);
+
+  // Observed min/max since run start (excluding invalid, stale, and simulated samples)
+  const [extremaSinceMs, setExtremaSinceMs] = useState(Date.now);
+  const [sensorExtrema, setSensorExtrema] = useState({});
+
+  useEffect(() => {
+    const id = setInterval(() => setClockNow(Date.now()), 500);
+    return () => clearInterval(id);
+  }, []);
 
   const { events, log, clear: clearLog, downloadCsv } = useEventLog();
 
   const {
     bmsData,
+    liveReadings,
+    heartbeats,
     communication,
     brakeApplied,
+    lastPacketAt,
+    streamStats,
+    isCommLost,
     sendChannelCommand,
     sendEmergencyCommand,
     sendGateCommand,
   } = useBmsSocket();
 
   const dataRate = useDataRate(bmsData);
+
+  // Accumulate observed min/max only from fresh, valid, live readings
+  useEffect(() => {
+    if (isCommLost) return;
+    const now = Date.now();
+    setSensorExtrema((prev) => {
+      let changed = false;
+      const next = { ...prev };
+
+      for (const { name } of TRACKED_SIGNALS) {
+        const r = liveReadings[name];
+        if (!r || !Number.isFinite(r.v) || now - r.t > STALE_MS) continue;
+        const cur = prev[name];
+        if (cur && cur.lastT >= r.t) continue;
+
+        changed = true;
+        next[name] = cur
+          ? {
+              min: Math.min(cur.min, r.v),
+              max: Math.max(cur.max, r.v),
+              count: cur.count + 1,
+              lastT: r.t,
+            }
+          : {
+              min: r.v,
+              max: r.v,
+              count: 1,
+              lastT: r.t,
+            };
+      }
+
+      return changed ? next : prev;
+    });
+  }, [liveReadings, isCommLost]);
+
+  const handleResetExtrema = () => {
+    setSensorExtrema({});
+    setExtremaSinceMs(Date.now());
+  };
 
   const [rawTelemetry, setRawTelemetry] = useState({
     emergencyStop: false,
@@ -72,126 +136,78 @@ function App() {
     propulsionLatencyMs: 10,
     embeddedLatencyMs: 50,
     mechLatencyMs: 30,
-
-    links: [
-      { name: "Electrical SYS", lastHeartbeat: Date.now() },
-      { name: "Propulsion System", lastHeartbeat: Date.now() },
-      { name: "Embedded SYS", lastHeartbeat: Date.now() },
-      { name: "Mech SYS", lastHeartbeat: Date.now() },
-    ],
   });
 
-  // Existing dashboard heartbeat update.
-  useEffect(() => {
-    const id = setInterval(() => {
-      setRawTelemetry((prev) => ({
-        ...prev,
-        links: prev.links.map((link) => ({
-          ...link,
-          lastHeartbeat: Date.now(),
-        })),
-      }));
-    }, 60);
+  // Hall 1 is reported in cm/s -> convert to m/s; mark stale on comm loss or age > 3 s.
+  const hall1Reading = liveReadings["Hall Sensor 1"];
+  const hall1Stale =
+    isCommLost ||
+    !hall1Reading ||
+    !Number.isFinite(hall1Reading.v) ||
+    clockNow - hall1Reading.t > STALE_MS;
 
-    return () => clearInterval(id);
-  }, []);
+  const measuredSpeed = {
+    mps: hall1Stale ? null : hall1Reading.v / 100,
+    rawCmps: hall1Stale ? null : hall1Reading.v,
+    stale: hall1Stale,
+    hasEverReceived: Boolean(hall1Reading),
+    updatedAt: hall1Reading?.t ?? null,
+  };
 
-  // Existing sidebar simulation used by the diagnostics recorder.
-  const [sideData, setSideData] = useState({
-    temps: null,
-    imu: null,
-    tempsSimulated: true,
-    imuSimulated: true,
+  // Derive Diagnostics sidebar data from real liveReadings (no simulation).
+  const rtdTemps = [1, 2, 3, 4, 5, 6].map((i) => {
+    const r = liveReadings[`RTD Sensor ${i}`];
+    return !isCommLost && r && Number.isFinite(r.v) && clockNow - r.t <= STALE_MS
+      ? r.v
+      : null;
   });
+  const hasLiveTemps = rtdTemps.some((v) => v !== null);
 
-  useEffect(() => {
-    let tick = 0;
-    let pos = 0;
-    let vel = 0;
+  const imuX = liveReadings["IMU X"];
+  const imuY = liveReadings["IMU Y"];
+  const imuZ = liveReadings["IMU Z"];
+  const hasLiveImu =
+    !isCommLost &&
+    [imuX, imuY, imuZ].some(
+      (r) => r && Number.isFinite(r.v) && clockNow - r.t <= STALE_MS
+    );
 
-    const id = setInterval(() => {
-      const phase = tick % 40;
-
-      if (phase === 0) {
-        pos = 0;
-        vel = 0;
-      }
-
-      let a = 0;
-      if (phase < 10) a = 2;
-      else if (phase < 20) a = 0;
-      else if (phase < 30) a = vel > 0 ? -2 : 0;
-
-      vel = Math.max(0, vel + a);
-      pos += vel;
-      tick += 1;
-
-      setSideData((prev) => ({
-        ...prev,
-        temps: [0, 1, 2, 3, 4, 5].map((i) =>
-          +(30 + i * 1.5 + Math.random() * 2).toFixed(1)
-        ),
-        imu: {
-          ax: a,
-          ay: 0,
-          az: 9.81,
-          roll: 0,
-          pitch: 0,
-          yaw: 0,
-          velocity: vel,
-          position: pos,
-        },
-      }));
-    }, 1000);
-
-    return () => clearInterval(id);
-  }, []);
+  const sideData = {
+    temps: hasLiveTemps ? rtdTemps : null,
+    imu:
+      hasLiveImu || !hall1Stale
+        ? {
+            ax: imuX?.v ?? 0,
+            ay: imuY?.v ?? 0,
+            az: imuZ?.v ?? 0,
+            roll: 0,
+            pitch: 0,
+            yaw: 0,
+            velocity: measuredSpeed.mps ?? 0,
+            position: 0,
+          }
+        : null,
+    tempsSimulated: false,
+    imuSimulated: false,
+  };
 
   const [page, setPage] = useHashPage();
   const recorder = useSideRecorder(sideData, 1000);
-
-  // Existing sensor-panel simulation.
-  const [sensors, setSensors] = useState({});
-  const sensorsSimulated = true;
-  const killedSensors = useRef(new Set());
-
-  useEffect(() => {
-    const defs = SENSOR_GROUPS.flatMap((group) => group.sensors);
-
-    const tick = () => {
-      const now = Date.now();
-
-      setSensors((prev) => {
-        const next = { ...prev };
-
-        defs.forEach((def) => {
-          if (killedSensors.current.has(def.name)) return;
-
-          next[def.name] = {
-            v: +(def.sim + (Math.random() - 0.5) * 0.6).toFixed(2),
-            t: now,
-          };
-        });
-
-        return next;
-      });
-    };
-
-    tick();
-    const id = setInterval(tick, 500);
-    return () => clearInterval(id);
-  }, []);
-
-  const handleToggleSensor = (name) => {
-    const killed = killedSensors.current;
-    if (killed.has(name)) killed.delete(name);
-    else killed.add(name);
-  };
 
   const telemetry = useSystemState({
     ...rawTelemetry,
     ...bmsData,
   });
+
+  // Unified brake position label so SafetyStatusPanel and SystemStatus never conflict
+  const unifiedEbsPosition =
+    brakeApplied || bmsData?.ebsDeployed || rawTelemetry.ebsDeployed
+      ? "Deployed"
+      : brakingInProcess
+        ? "Deploying..."
+        : isCommLost || lastPacketAt === null
+          ? "Unknown (Stale)"
+          : "Retracted";
 
   const displayedState = telemetry.latencyFault
     ? "EMERGENCY"
@@ -199,7 +215,48 @@ function App() {
       ? selectedState
       : telemetry.currentState;
 
+  const lastConfirmedStateRef = useRef("NO DATA");
+  if (!isCommLost && lastPacketAt !== null) {
+    lastConfirmedStateRef.current = displayedState;
+  }
+  const lastConfirmedState = lastConfirmedStateRef.current;
+
   const telemEmergency = Number(bmsData?.emergencyCondition) || 0;
+
+  // Per-sensor fault & recovery conditions (SR.8.1 / SR.8.5.2)
+  const sensorFaultConditions = TRACKED_SIGNALS.map(({ name, slave }) => {
+    const reading = liveReadings[name];
+    const bounds = boundsFor(name);
+    const isStale = Boolean(reading) && (isCommLost || clockNow - reading.t > STALE_MS);
+    const isInvalid = Boolean(reading) && !Number.isFinite(reading.v);
+    const isOutOfRange =
+      Boolean(reading) &&
+      !isStale &&
+      Number.isFinite(reading.v) &&
+      Boolean(bounds) &&
+      outside(reading.v, bounds);
+
+    const active = isStale || isInvalid || isOutOfRange;
+    const isPressureWarning = name === "Pressure Sensor 1" && isOutOfRange;
+
+    let cause = "";
+    if (isStale) {
+      cause = `Stale reading (no update for ${((clockNow - reading.t) / 1000).toFixed(1)} s)`;
+    } else if (isInvalid) {
+      cause = "Invalid / non-numeric sensor value";
+    } else if (isOutOfRange) {
+      cause = `Value ${reading.v.toFixed(2)} outside bounds [${bounds.min}, ${bounds.max}]`;
+    }
+
+    return {
+      key: `sensor-fault-${name}`,
+      active,
+      severity: isPressureWarning ? "warning" : "error",
+      source: `${slave} / ${name}`,
+      cause,
+      clearedCause: `${name} recovered within normal bounds`,
+    };
+  });
 
   useConditionLog(log, [
     {
@@ -237,6 +294,7 @@ function App() {
       severity: "error",
       source: "HV BMS",
       cause: `Fault: ${(telemetry.faultFlags || []).join(", ") || "unknown"}`,
+      clearedCause: "HV BMS fault cleared",
     },
     {
       key: "lv-bms",
@@ -244,6 +302,7 @@ function App() {
       severity: "error",
       source: "LV BMS",
       cause: `Fault: ${(telemetry.lvfaultFlags || []).join(", ") || "unknown"}`,
+      clearedCause: "LV BMS fault cleared",
     },
     {
       key: "link-pod",
@@ -263,6 +322,15 @@ function App() {
       cause: "Communication lost with the master (master to pilot)",
       clearedCause: "Communication with the master restored",
     },
+    {
+      key: "telemetry-freshness",
+      active: isCommLost && lastPacketAt !== null,
+      severity: "error",
+      source: "Telemetry",
+      cause: `Telemetry stale (${streamStats.ageMs ?? "unknown"} ms) - readings marked stale; last confirmed state: ${lastConfirmedState}`,
+      clearedCause: "Fresh telemetry resumed - live readings restored",
+    },
+    ...sensorFaultConditions,
   ]);
 
   const prevState = useRef(displayedState);
@@ -358,6 +426,13 @@ function App() {
         onClearLog={clearLog}
         onDownloadLog={downloadCsv}
         dataRate={dataRate}
+        sensors={liveReadings}
+        sensorExtrema={sensorExtrema}
+        extremaSinceMs={extremaSinceMs}
+        onResetExtrema={handleResetExtrema}
+        commLost={isCommLost}
+        measuredSpeed={measuredSpeed}
+        telemetry={telemetry}
       />
     );
   }
@@ -366,12 +441,18 @@ function App() {
     <ControlCenter
       telemetryData={{
         ...telemetry,
+        ebsPosition: unifiedEbsPosition,
+        links: heartbeats,
         currentState: displayedState,
         communication,
         emergencyCondition: estopLatched
           ? 5
           : (bmsData?.emergencyCondition ?? 0),
       }}
+      measuredSpeed={measuredSpeed}
+      streamStats={streamStats}
+      isCommLost={isCommLost}
+      lastConfirmedState={lastConfirmedState}
       brakingInProcess={brakingInProcess}
       onEmergencyTrigger={handleEmergencyTrigger}
       onStateChange={handleStateChange}
@@ -381,9 +462,8 @@ function App() {
       onSetGateDriver={handleSetGateDriver}
       gateRequested={gateRequested}
       sidebarData={sideData}
-      sensors={sensors}
-      sensorsSimulated={sensorsSimulated}
-      onToggleSensor={handleToggleSensor}
+      sensors={liveReadings}
+      sensorsSimulated={false}
       integrityVerdict={recorder.report?.verdict ?? "NO RUN"}
       onNavigate={setPage}
       events={events}

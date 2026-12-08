@@ -1,5 +1,13 @@
 import { useState, useEffect } from "react";
-import { Wifi } from "lucide-react";
+import {
+  Wifi,
+  TrendingUp,
+  Activity,
+  Thermometer,
+  ShieldCheck,
+  Navigation,
+  ClipboardList,
+} from "lucide-react";
 import SafetyStatusPanel from "./SafetyStatusPanel";
 import { STATE_REQUIREMENTS } from "./stateRequirements";
 import EStopButton from "./EStopButton";
@@ -7,15 +15,15 @@ import BatteryPanel from "./BatteryPanel";
 import LvBatteryPanel from "./LvBatteryPanel";
 import PropulsionPanel from "./PropulsionPanel";
 import CommHeartbeatPanel from "./Commonheartbeatpanel";
-import { Thermometer, ShieldCheck, Navigation, ClipboardList } from "lucide-react";
 import ThemeToggle from "./ThemeToggle";
 import CommunicationStatus from "./CommunicationStatus";
 import SensorPanel from "./Sensorpanel";
 import InverterControl from "./InverterControl";
+
 // ---------------------------------------------------------------
 // TOP NAV BAR
 // ---------------------------------------------------------------
-function TopNav() {
+function TopNav({ isCommLost, streamStats }) {
   const [now, setNow] = useState(new Date());
 
   useEffect(() => {
@@ -30,6 +38,8 @@ function TopNav() {
     day: "2-digit",
   });
 
+  const overallHz = streamStats?.overallHz ?? 0;
+
   return (
     <div className="flex items-center justify-between bg-slate-900 border border-slate-800 rounded-xl px-5 py-3 mb-4">
       <div className="flex items-center gap-3">
@@ -42,9 +52,17 @@ function TopNav() {
       </div>
 
       <div className="flex items-center gap-4">
-        <div className="flex items-center gap-1.5 text-xs text-slate-400 font-mono">
+        <div
+          className={`flex items-center gap-1.5 text-xs font-mono ${
+            isCommLost
+              ? "text-red-400"
+              : overallHz >= 2
+                ? "text-emerald-400"
+                : "text-amber-400"
+          }`}
+        >
           <Wifi className="w-3.5 h-3.5" />
-          SYNC OK
+          {isCommLost ? "LINK STALE" : `LIVE · ${overallHz.toFixed(1)} Hz`}
         </div>
         <ThemeToggle />
       </div>
@@ -174,32 +192,30 @@ function Panel({ title, span = 4, height = "h-auto", children }) {
 
 export default function ControlCenter({
   telemetryData,
+  measuredSpeed,
+  streamStats,
+  isCommLost,
+  lastConfirmedState,
   onEmergencyTrigger,
   onStateChange,
   onLatencyMeasured,
   onHeartbeatLoss,
   onSetChannel,
-  sidebarData,        // temps / IMU data (used for the live summary on the buttons)
-  integrityVerdict,   // "PASS" | "WARN" | "FAIL" | "NO RUN"
-  onNavigate,         // (page) => void, "temps" | "integrity" | "imu" | "main"
-  sensors,            // NEW
-  sensorsSimulated,   // NEW
-  onToggleSensor, 
-  brakingInProcess,    // NEW
-  events,              // event log entries
-  onClearLog,
-  onDownloadLog,
-  dataRate,            // { hz, ageMs } live data rate
-  onSetGateDriver,     // (on: boolean) => void
-  gateRequested,       // true | false | null
-})  // (page) => void, "temps" | "integrity" | "imu" | "main"
- {
-  const maxTemp = Array.isArray(sidebarData?.temps)
-    ? Math.max(...sidebarData.temps.filter((v) => typeof v === "number"))
-    : null;
-  const velocity = sidebarData?.imu?.velocity;
+  sidebarData,
+  integrityVerdict,
+  onNavigate,
+  sensors,
+  brakingInProcess,
+  events,
+  onSetGateDriver,
+  gateRequested,
+}) {
+  const validTemps = Array.isArray(sidebarData?.temps)
+    ? sidebarData.temps.filter((v) => typeof v === "number" && Number.isFinite(v))
+    : [];
+  const maxTemp = validTemps.length ? Math.max(...validTemps) : null;
+  const velocity = measuredSpeed?.mps;
 
-  // Event log summary for the Diagnostics button
   const eventList = Array.isArray(events) ? events : [];
   const recentCritical = eventList.some(
     (e) => e.severity === "critical" && Date.now() - e.t < 5 * 60 * 1000
@@ -210,12 +226,11 @@ export default function ControlCenter({
     FAIL: "text-red-400",
   };
 
-  // Safe fallback to prevent undefined reads if data hasn't loaded
   const telemetry = telemetryData || {};
 
   return (
     <div className="min-h-screen w-full bg-slate-950 text-slate-100 p-4">
-      <TopNav />
+      <TopNav isCommLost={isCommLost} streamStats={streamStats} />
 
       <div className="grid grid-cols-12 gap-4">
         {/* System status panel */}
@@ -231,44 +246,86 @@ export default function ControlCenter({
           />
         </Panel>
 
-        {/* Emergency control panel */}
-        <Panel title="Emergency control" span={4}>
-          <EStopButton
-            onTrigger={onEmergencyTrigger}
-            currentState={telemetry?.currentState}
-            onLatencyMeasured={onLatencyMeasured}
-            displayLatencyMs={telemetry?.estopLatencyMs}
-          />
+        {/* Emergency control + Measured Speed panel */}
+        <Panel title="Emergency control & Speed" span={4}>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 h-full items-center">
+            <EStopButton
+              onTrigger={onEmergencyTrigger}
+              currentState={telemetry?.currentState}
+              onLatencyMeasured={onLatencyMeasured}
+              displayLatencyMs={telemetry?.estopLatencyMs}
+            />
+
+            <div
+              className={`rounded-xl border p-3 flex flex-col justify-between h-full ${
+                measuredSpeed?.stale
+                  ? "border-amber-500/40 bg-amber-950/15"
+                  : "border-slate-800 bg-slate-950/60"
+              }`}
+            >
+              <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                <span>Measured Speed</span>
+                <span
+                  className={
+                    measuredSpeed?.stale
+                      ? "text-amber-400 font-bold"
+                      : "text-emerald-400 font-bold"
+                  }
+                >
+                  {measuredSpeed?.stale
+                    ? measuredSpeed?.hasEverReceived
+                      ? "STALE"
+                      : "NO DATA"
+                    : "LIVE"}
+                </span>
+              </div>
+
+              <div className="my-2">
+                <div className="font-mono text-3xl font-bold tracking-tight text-slate-100">
+                  {measuredSpeed?.mps !== null && measuredSpeed?.mps !== undefined
+                    ? measuredSpeed.mps.toFixed(2)
+                    : "--"}
+                  <span className="text-sm font-normal text-slate-400 ml-1">m/s</span>
+                </div>
+                <div className="font-mono text-[11px] text-slate-500 mt-0.5">
+                  Hall 1:{" "}
+                  {measuredSpeed?.rawCmps !== null && measuredSpeed?.rawCmps !== undefined
+                    ? `${measuredSpeed.rawCmps.toFixed(0)} cm/s`
+                    : "--"}
+                </div>
+              </div>
+
+              <div className="font-mono text-[10px] text-slate-500 border-t border-slate-800/80 pt-1.5">
+                Hall 1 rate: {(streamStats?.hall1Hz ?? 0).toFixed(1)} Hz
+              </div>
+            </div>
+          </div>
         </Panel>
 
         {/* Safety status panel */}
         <Panel title="Safety status" span={4}>
-  <SafetyStatusPanel telemetryData={telemetry} />
-</Panel>
+          <SafetyStatusPanel telemetryData={telemetry} />
+        </Panel>
 
-{/* ---------------------------------------------------------
-    COMMUNICATION STATUS
----------------------------------------------------------- */}
+        {/* COMMUNICATION STATUS */}
+        <CommunicationStatus
+          communication={telemetry?.communication}
+          braking={brakingInProcess}
+          commLost={isCommLost}
+          lastConfirmedState={lastConfirmedState}
+        />
 
-<CommunicationStatus
-  communication={telemetry?.communication}
-  braking={brakingInProcess}
-/>
-
-{/* HV Battery panel */}
-<Panel title="HV Battery" span={4}>
-  <BatteryPanel
-    telemetryData={telemetry}
-    onSetChannel={onSetChannel}
-  />
-</Panel>
+        {/* HV Battery panel */}
+        <Panel title="HV Battery" span={4}>
+          <BatteryPanel telemetryData={telemetry} onSetChannel={onSetChannel} />
+        </Panel>
 
         {/* LV Battery panel */}
         <Panel title="LV Battery" span={4}>
           <LvBatteryPanel telemetryData={telemetry} />
         </Panel>
 
-              {/* Right column beside the HV and LV batteries */}
+        {/* Right column beside the HV and LV batteries */}
         <div className="col-span-12 md:col-span-4 flex flex-col gap-4">
           <Panel title="Propulsion">
             <PropulsionPanel telemetryData={telemetry} />
@@ -294,15 +351,32 @@ export default function ControlCenter({
         <Panel title="Sensors" span={12}>
           <SensorPanel
             sensors={sensors}
-            simulated={sensorsSimulated}
-            onToggleSim={onToggleSensor}
+            commLost={isCommLost}
+            streamStats={streamStats}
           />
         </Panel>
 
         {/* Diagnostics: each button opens a full page with a way back */}
         <Panel title="Diagnostics" span={12}>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-3">
             {[
+              {
+                id: "motion",
+                label: "Motion Profile",
+                Icon: TrendingUp,
+                summary:
+                  typeof velocity === "number"
+                    ? `${velocity.toFixed(2)} m/s · 10 m/s target`
+                    : "10 m/s target · Run CSV",
+                color: "text-amber-300",
+              },
+              {
+                id: "health",
+                label: "Sensor Health",
+                Icon: Activity,
+                summary: "Min / Max · Since run start",
+                color: "text-cyan-300",
+              },
               {
                 id: "temps",
                 label: "Temperatures",
@@ -325,7 +399,7 @@ export default function ControlCenter({
                 label: "IMU",
                 Icon: Navigation,
                 summary:
-                  typeof velocity === "number" ? `${velocity.toFixed(1)} m/s` : "NO DATA",
+                  typeof velocity === "number" ? `${velocity.toFixed(2)} m/s` : "NO DATA",
                 color: "text-slate-300",
               },
               {
@@ -341,12 +415,12 @@ export default function ControlCenter({
               <button
                 key={id}
                 onClick={() => onNavigate && onNavigate(id)}
-                className="flex items-center gap-5 text-left px-6 py-7 rounded-xl border-2 border-slate-700 bg-slate-950/50 hover:border-cyan-500 hover:bg-slate-900 active:scale-[0.98] transition-all"
+                className="flex items-center gap-4 text-left px-5 py-6 rounded-xl border-2 border-slate-700 bg-slate-950/50 hover:border-cyan-500 hover:bg-slate-900 active:scale-[0.98] transition-all cursor-pointer"
               >
-                <Icon className="w-10 h-10 text-cyan-400 flex-shrink-0" />
+                <Icon className="w-8 h-8 text-cyan-400 flex-shrink-0" />
                 <span className="flex flex-col gap-1">
-                  <span className="font-mono text-xl text-slate-100">{label}</span>
-                  <span className={`font-mono text-base ${color}`}>{summary}</span>
+                  <span className="font-mono text-base text-slate-100">{label}</span>
+                  <span className={`font-mono text-xs ${color}`}>{summary}</span>
                 </span>
               </button>
             ))}

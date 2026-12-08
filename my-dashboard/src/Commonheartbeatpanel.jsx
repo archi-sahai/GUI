@@ -1,61 +1,75 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 
-// ---------------------------------------------------------------
-// CommHeartbeatPanel
-// ---------------------------------------------------------------
-// A system shows FAULT if EITHER of two independent things is true:
-//   1. Its heartbeat timestamp has gone stale (no update in time)
-//   2. Its latency (from useSystemState's systemFaults list) is over
-//      the limit
-// These are two separate signals combined into one badge — a system
-// could have a fine heartbeat but bad latency, or vice versa, and
-// either one alone should flag it.
-const HEARTBEAT_TIMEOUT_MS = 100;
+// Note: if the pod transmits at >= 2 Hz (every <= 500 ms), keep this aligned
+// with your actual heartbeat interval (e.g. 1500 ms) unless Pilot reports sub-100 ms ages.
+const HEARTBEAT_TIMEOUT_MS = 1500;
 
-export default function CommHeartbeatPanel({ links = [], systemFaults = [], onHeartbeatLoss }) {
-  const [now, setNow] = useState(Date.now());
+export default function CommHeartbeatPanel({
+  links = [],
+  systemFaults = [],
+  onHeartbeatLoss,
+}) {
+  const [now, setNow] = useState(Date.now);
+  const hadLossRef = useRef(false);
 
   useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 100);
+    const id = setInterval(() => setNow(Date.now()), 200);
     return () => clearInterval(id);
   }, []);
 
-  // A Set of system NAMES currently reported as faulting by
-  // useSystemState (latency faults, IMD, BMS, etc). We only need to
-  // know "is this link's name in the fault list", not the details —
-  // the details are shown elsewhere (e.g. a systemFaults list).
   const faultedSystemNames = new Set(systemFaults.map((f) => f.system));
 
+  const evaluated = links.map((link) => {
+    const hasReceived = link.lastHeartbeat !== null && link.lastHeartbeat !== undefined;
+    const ageMs = hasReceived
+      ? Number.isFinite(link.pilotAgeMs)
+        ? link.pilotAgeMs
+        : Math.max(0, now - link.lastHeartbeat)
+      : null;
+
+    const heartbeatStale = hasReceived && ageMs > HEARTBEAT_TIMEOUT_MS;
+    const latencyFault = faultedSystemNames.has(link.name);
+
+    let status = "OK";
+    if (!hasReceived) status = "NO DATA";
+    else if (heartbeatStale || latencyFault) status = "FAULT";
+
+    return { ...link, ageMs, heartbeatStale, latencyFault, status };
+  });
+
   useEffect(() => {
-    const anyHeartbeatLost = links.some(
-      (link) => now - link.lastHeartbeat > HEARTBEAT_TIMEOUT_MS
-    );
-    if (anyHeartbeatLost && onHeartbeatLoss) {
-      onHeartbeatLoss();
+    const anyLost = evaluated.some((l) => l.heartbeatStale);
+    if (anyLost && !hadLossRef.current) {
+      hadLossRef.current = true;
+      onHeartbeatLoss?.();
+    } else if (!anyLost) {
+      hadLossRef.current = false;
     }
-  }, [now, links, onHeartbeatLoss]);
+  }, [evaluated, onHeartbeatLoss]);
 
   return (
     <div className="flex flex-col gap-2">
-      {links.map((link) => {
-        const heartbeatStale = now - link.lastHeartbeat > HEARTBEAT_TIMEOUT_MS;
-        const latencyFault = faultedSystemNames.has(link.name);
-        const isFault = heartbeatStale || latencyFault;
+      {evaluated.map((link) => {
+        const badgeStyle =
+          link.status === "FAULT"
+            ? "text-red-300 bg-red-950/60 border border-red-500/40"
+            : link.status === "NO DATA"
+              ? "text-slate-400 bg-slate-900 border border-slate-700"
+              : "text-emerald-400";
 
         return (
-          <div key={link.name} className="flex items-center justify-between">
+          <div key={link.name} className="flex items-center justify-between gap-2">
             <span className="text-slate-200 font-mono text-sm font-semibold">
               {link.name}
             </span>
-            <span
-              className={`text-xs font-mono font-bold px-2 py-0.5 rounded ${
-                isFault
-                  ? "text-red-300 bg-red-950/60 border border-red-500/40"
-                  : "text-emerald-400"
-              }`}
-            >
-              {isFault ? "FAULT" : "OK"}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-mono text-slate-500">
+                {link.ageMs !== null ? `${Math.round(link.ageMs)} ms` : "--"}
+              </span>
+              <span className={`text-xs font-mono font-bold px-2 py-0.5 rounded ${badgeStyle}`}>
+                {link.status}
+              </span>
+            </div>
           </div>
         );
       })}
