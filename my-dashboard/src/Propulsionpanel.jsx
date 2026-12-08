@@ -1,7 +1,3 @@
-// ---------------------------------------------------------------
-// Status pill — same visual language as SafetyStatusPanel's rows:
-// dark box, label left, colored dot + word on the right.
-// ---------------------------------------------------------------
 function StatusPill({ label, status }) {
   const normalized = String(status).toUpperCase();
 
@@ -15,7 +11,7 @@ function StatusPill({ label, status }) {
       case "DISABLED":
       case "ERROR":
         return "text-red-400";
-      default: // e.g. STANDBY, INIT
+      default:
         return "text-amber-400";
     }
   };
@@ -23,7 +19,10 @@ function StatusPill({ label, status }) {
   return (
     <div className="flex items-center justify-between bg-slate-950/60 border border-slate-800 rounded-lg px-3 py-2">
       <span className="font-mono text-xs text-slate-400">{label}</span>
-      <span className={`font-mono text-xs font-bold flex items-center gap-1.5 ${style()}`}>
+
+      <span
+        className={`font-mono text-xs font-bold flex items-center gap-1.5 ${style()}`}
+      >
         <span className="w-1.5 h-1.5 rounded-full bg-current" />
         {status}
       </span>
@@ -31,41 +30,11 @@ function StatusPill({ label, status }) {
   );
 }
 
-// ---------------------------------------------------------------
-// PropulsionPanel
-// ---------------------------------------------------------------
-// Expects telemetryData to carry:
-//   driveCurrent          number (A)
-//   motorControllerStatus string  ("READY" | "FAULT" | ...)
-//   converterStatus       string  ("READY" | "FAULT" | ...)
-//   propulsionStatus      string  ("ENABLED" | "DISABLED" | ...)
-//
-// DC-link voltage was removed (no DC-link capacitor any more).
-// ---------------------------------------------------------------
 export default function PropulsionPanel({ telemetryData }) {
-  const {
-    driveCurrent = 0,
-    motorControllerStatus = "READY",
-    converterStatus = "READY",
-    propulsionStatus = "ENABLED",
-  } = telemetryData || {};
+  const { propulsionStatus = "ENABLED" } = telemetryData || {};
 
   return (
     <div className="flex flex-col gap-2.5">
-      {/* Drive current, plain stat box */}
-      <div className="bg-slate-950/60 border border-slate-800 rounded-lg px-3 py-2.5">
-        <div className="font-mono text-[10px] tracking-wider text-slate-500 uppercase mb-1">
-          Drive Current
-        </div>
-        <div className="font-mono text-2xl font-bold text-slate-100 tabular-nums">
-          {Number(driveCurrent).toFixed(1)}
-          <span className="text-sm text-slate-400 ml-1">A</span>
-        </div>
-      </div>
-
-      {/* Status pills */}
-      <StatusPill label="Motor Controller" status={motorControllerStatus} />
-      <StatusPill label="Converter" status={converterStatus} />
       <StatusPill label="Propulsion System" status={propulsionStatus} />
     </div>
   );

@@ -11,6 +11,7 @@ import { Thermometer, ShieldCheck, Navigation, ClipboardList } from "lucide-reac
 import ThemeToggle from "./ThemeToggle";
 import CommunicationStatus from "./CommunicationStatus";
 import SensorPanel from "./Sensorpanel";
+import InverterControl from "./InverterControl";
 // ---------------------------------------------------------------
 // TOP NAV BAR
 // ---------------------------------------------------------------
@@ -189,6 +190,8 @@ export default function ControlCenter({
   onClearLog,
   onDownloadLog,
   dataRate,            // { hz, ageMs } live data rate
+  onSetGateDriver,     // (on: boolean) => void
+  gateRequested,       // true | false | null
 })  // (page) => void, "temps" | "integrity" | "imu" | "main"
  {
   const maxTemp = Array.isArray(sidebarData?.temps)
@@ -265,22 +268,35 @@ export default function ControlCenter({
           <LvBatteryPanel telemetryData={telemetry} />
         </Panel>
 
-        {/* Propulsion panel */}
-        <Panel title="Propulsion" span={4}>
-          <PropulsionPanel telemetryData={telemetry} />
-        </Panel>
+              {/* Right column beside the HV and LV batteries */}
+        <div className="col-span-12 md:col-span-4 flex flex-col gap-4">
+          <Panel title="Propulsion">
+            <PropulsionPanel telemetryData={telemetry} />
 
-        {/* Communication panel */}
-          <Panel title="Communication & Heartbeat" span={4}>
-          <CommHeartbeatPanel
-            links={telemetry?.links}
-            systemFaults={telemetry?.systemFaults}
-            onHeartbeatLoss={onHeartbeatLoss}
+            <InverterControl
+              confirmedOn={telemetry?.gateDriverOn}
+              requestedOn={gateRequested}
+              onSet={onSetGateDriver}
+              locked={Number(telemetry?.emergencyCondition) > 0}
+            />
+          </Panel>
+
+          <Panel title="Communication & Heartbeat">
+            <CommHeartbeatPanel
+              links={telemetry?.links}
+              systemFaults={telemetry?.systemFaults}
+              onHeartbeatLoss={onHeartbeatLoss}
+            />
+          </Panel>
+        </div>
+
+        {/* Sensors use the full row below the batteries */}
+        <Panel title="Sensors" span={12}>
+          <SensorPanel
+            sensors={sensors}
+            simulated={sensorsSimulated}
+            onToggleSim={onToggleSensor}
           />
-        </Panel>
-        {/*Sensor panel*/}
-        <Panel title="Sensors" span={8}>
-          <SensorPanel sensors={sensors} simulated={sensorsSimulated} onToggleSim={onToggleSensor} />
         </Panel>
 
         {/* Diagnostics: each button opens a full page with a way back */}

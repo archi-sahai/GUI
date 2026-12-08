@@ -1,15 +1,11 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useEffect, useRef } from "react";
 import ControlCenter from "./ControlCenter";
 import { useSystemState } from "./useSystemState";
 import { useBmsSocket } from "./useBmsSocket";
-import DiagnosticsPage, { useHashPage, useSideRecorder } from "./SidePages";
-import { checkCriticalSignals } from "./criticalSignalBounds";
+import DiagnosticsPage, { useHashPage, useSideRecorder } from "./Sidepages";
+import { SENSOR_GROUPS } from "./Sensorpanel";
 import { useEventLog, useConditionLog, useDataRate } from "./useEventLog";
 import "./theme.css";
-
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
-}
 
 const LATENCY_LIMIT_MS = 100;
 const LATENCY_KEYS = [
@@ -22,78 +18,31 @@ const LATENCY_KEYS = [
 
 function App() {
   const [selectedState, setSelectedState] = useState(null);
-
-  // E-stop pressed = Emergency Condition 5 (latched).
-  // Conditions 1-4 come from telemetry as bmsData.emergencyCondition.
   const [brakingInProcess, setBrakingInProcess] = useState(false);
   const [estopLatched, setEstopLatched] = useState(false);
+  const [gateRequested, setGateRequested] = useState(null);
 
-  // Event log (SR.8.1 / SR.8.5.2)
   const { events, log, clear: clearLog, downloadCsv } = useEventLog();
-
-  const handleSocketPacket = useCallback(
-    (raw) => {
-      const text = typeof raw === "string" ? raw : String(raw);
-      log("info", "Bridge RX", text);
-    },
-    [log]
-  );
-
-  // -------------------------------------------------------------
-  // LIVE BMS CONNECTION
-  // -------------------------------------------------------------
-
-  const activeSensorIssues = useRef(new Set());
-  const handleSensorUpdate = useCallback((update) => {
-    const { violations, warnings } = checkCriticalSignals({}, update);
-    const active = activeSensorIssues.current;
-    const issues = new Map();
-    for (const issue of violations) issues.set(issue.signal, [issue, "critical"]);
-    for (const issue of warnings) issues.set(issue.signal, [issue, "warning"]);
-
-    for (const signal of Object.keys(update)) {
-      if (issues.has(signal)) {
-        if (active.has(signal)) continue;
-        active.add(signal);
-        const [issue, severity] = issues.get(signal);
-        log(severity, signal, `${issue.value}: ${issue.reason}`);
-      } else if (active.delete(signal)) {
-        log("info", signal, "Reading returned within bounds");
-      }
-    }
-  }, [log]);
 
   const {
     bmsData,
     communication,
     brakeApplied,
-    sendEmergencyCommand,
     sendChannelCommand,
-    liveReadings,
-  } = useBmsSocket(handleSocketPacket, handleSensorUpdate);
+    sendEmergencyCommand,
+    sendGateCommand,
+  } = useBmsSocket();
 
-  // Data refresh rate from the bridge (SR.8.5.4: 2 Hz or faster)
   const dataRate = useDataRate(bmsData);
 
-  // -------------------------------------------------------------
-  // INITIAL SYSTEM TELEMETRY
-  // -------------------------------------------------------------
-
   const [rawTelemetry, setRawTelemetry] = useState({
-    // SYSTEM STATE
     emergencyStop: false,
     hvEnabled: false,
     maintenanceMode: false,
-
     sdcClosed: true,
     ebsDeployed: false,
 
-    hvalGreen: true,
-    hvalRed: false,
-
-    imdStatus: "OK",
-
-    // HV BMS DATA
+    // HV battery
     soc: 0,
     packVoltage: 0,
     packCurrent: 0,
@@ -105,7 +54,7 @@ function App() {
     faultFlags: [],
     channelLiveOn: false,
 
-    // LV BATTERY
+    // LV battery
     lvsoc: 0,
     lvpackVoltage: 0,
     lvpackCurrent: 0,
@@ -116,20 +65,14 @@ function App() {
     lvfaultFlags: [],
     lvBmsStatus: "NO DATA",
 
-    // PROPULSION
-    driveCurrent: 45.2,
-    motorControllerStatus: "READY",
-    converterStatus: "READY",
     propulsionStatus: "ENABLED",
 
-    // LATENCIES
     estopLatencyMs: 25,
     elecLatencyMs: 20,
     propulsionLatencyMs: 10,
     embeddedLatencyMs: 50,
     mechLatencyMs: 30,
 
-    // COMMUNICATION HEARTBEATS
     links: [
       { name: "Electrical SYS", lastHeartbeat: Date.now() },
       { name: "Propulsion System", lastHeartbeat: Date.now() },
@@ -138,10 +81,7 @@ function App() {
     ],
   });
 
-  // -------------------------------------------------------------
-  // HEARTBEAT UPDATE
-  // -------------------------------------------------------------
-
+  // Existing dashboard heartbeat update.
   useEffect(() => {
     const id = setInterval(() => {
       setRawTelemetry((prev) => ({
@@ -156,63 +96,108 @@ function App() {
     return () => clearInterval(id);
   }, []);
 
-  // -------------------------------------------------------------
-  // Use live readings for the sensor panel and secondary views.
-  const sideData = useMemo(() => {
-    const imu = {};
-    for (const [name, reading] of Object.entries(liveReadings)) {
-      if (name.startsWith("IMU ")) imu[name.slice(4)] = reading.v;
-    }
-    return {
-      temps: Array.from({ length: 6 }, (_, i) => liveReadings[`RTD Sensor ${i + 1}`]?.v),
-      imu, tempsSimulated: false, imuSimulated: false,
-    };
-  }, [liveReadings]);
-
-  const [page, setPage] = useHashPage();
-  const recorder = useSideRecorder(sideData, 1000);
-
-  // SIMULATION (non-BMS values only)
-  // -------------------------------------------------------------
+  // Existing sidebar simulation used by the diagnostics recorder.
+  const [sideData, setSideData] = useState({
+    temps: null,
+    imu: null,
+    tempsSimulated: true,
+    imuSimulated: true,
+  });
 
   useEffect(() => {
+    let tick = 0;
+    let pos = 0;
+    let vel = 0;
+
     const id = setInterval(() => {
-      setRawTelemetry((prev) => ({
+      const phase = tick % 40;
+
+      if (phase === 0) {
+        pos = 0;
+        vel = 0;
+      }
+
+      let a = 0;
+      if (phase < 10) a = 2;
+      else if (phase < 20) a = 0;
+      else if (phase < 30) a = vel > 0 ? -2 : 0;
+
+      vel = Math.max(0, vel + a);
+      pos += vel;
+      tick += 1;
+
+      setSideData((prev) => ({
         ...prev,
-        driveCurrent: +clamp(
-          prev.driveCurrent + (Math.random() - 0.5) * 1.5,
-          0,
-          100
-        ).toFixed(1),
+        temps: [0, 1, 2, 3, 4, 5].map((i) =>
+          +(30 + i * 1.5 + Math.random() * 2).toFixed(1)
+        ),
+        imu: {
+          ax: a,
+          ay: 0,
+          az: 9.81,
+          roll: 0,
+          pitch: 0,
+          yaw: 0,
+          velocity: vel,
+          position: pos,
+        },
       }));
-    }, 500);
+    }, 1000);
 
     return () => clearInterval(id);
   }, []);
 
-  // -------------------------------------------------------------
-  // MERGE BMS DATA
-  // -------------------------------------------------------------
+  const [page, setPage] = useHashPage();
+  const recorder = useSideRecorder(sideData, 1000);
+
+  // Existing sensor-panel simulation.
+  const [sensors, setSensors] = useState({});
+  const sensorsSimulated = true;
+  const killedSensors = useRef(new Set());
+
+  useEffect(() => {
+    const defs = SENSOR_GROUPS.flatMap((group) => group.sensors);
+
+    const tick = () => {
+      const now = Date.now();
+
+      setSensors((prev) => {
+        const next = { ...prev };
+
+        defs.forEach((def) => {
+          if (killedSensors.current.has(def.name)) return;
+
+          next[def.name] = {
+            v: +(def.sim + (Math.random() - 0.5) * 0.6).toFixed(2),
+            t: now,
+          };
+        });
+
+        return next;
+      });
+    };
+
+    tick();
+    const id = setInterval(tick, 500);
+    return () => clearInterval(id);
+  }, []);
+
+  const handleToggleSensor = (name) => {
+    const killed = killedSensors.current;
+    if (killed.has(name)) killed.delete(name);
+    else killed.add(name);
+  };
 
   const telemetry = useSystemState({
     ...rawTelemetry,
     ...bmsData,
-    emergencyStop: rawTelemetry.emergencyStop || bmsData?.emergencyStop,
-  }, liveReadings);
+  });
 
-  // -------------------------------------------------------------
-  // DISPLAYED SYSTEM STATE
-  // -------------------------------------------------------------
-
-  const displayedState = telemetry.currentState === "EMERGENCY"
+  const displayedState = telemetry.latencyFault
     ? "EMERGENCY"
     : selectedState !== null
-    ? selectedState
-    : telemetry.currentState;
-
-  // -------------------------------------------------------------
-  // EVENT LOGGING
-  // -------------------------------------------------------------
+      ? selectedState
+      : telemetry.currentState;
 
   const telemEmergency = Number(bmsData?.emergencyCondition) || 0;
 
@@ -237,6 +222,14 @@ function App() {
       severity: "critical",
       source: "Latency",
       cause: `Command latency above ${LATENCY_LIMIT_MS} ms`,
+    },
+    {
+      key: "braking",
+      active: brakingInProcess,
+      severity: "warning",
+      source: "Brakes",
+      cause: "Brake command sent, waiting for master acknowledgement",
+      clearedCause: "Brake applied (master acknowledged)",
     },
     {
       key: "hv-bms",
@@ -273,6 +266,7 @@ function App() {
   ]);
 
   const prevState = useRef(displayedState);
+
   useEffect(() => {
     if (prevState.current !== displayedState) {
       log("info", "State", `${prevState.current} -> ${displayedState}`);
@@ -280,48 +274,34 @@ function App() {
     }
   }, [displayedState, log]);
 
-  // -------------------------------------------------------------
-  // STATE BUTTON CLICK
-  // -------------------------------------------------------------
-
   const handleStateChange = (state) => {
     setRawTelemetry((prev) => {
       const next = { ...prev };
-      LATENCY_KEYS.forEach((k) => {
-        if (next[k] > LATENCY_LIMIT_MS) next[k] = 0;
+
+      LATENCY_KEYS.forEach((key) => {
+        if (next[key] > LATENCY_LIMIT_MS) next[key] = 0;
       });
+
       return next;
     });
+
     setSelectedState(state);
   };
 
-  // -------------------------------------------------------------
-  // EMERGENCY
-  // -------------------------------------------------------------
-
-  useEffect(() => {
-    if (brakeApplied) setBrakingInProcess(false);
-  }, [brakeApplied]);
-
   const handleEmergencyTrigger = () => {
-    const sent = sendEmergencyCommand();
-    if (sent) {
-      setBrakingInProcess(!brakeApplied);
-      log("critical", "E-stop", "Manual E-stop command sent to telemetry");
-    } else {
-      log("critical", "E-stop", "Manual E-stop command could not be sent to telemetry");
-    }
     setEstopLatched(true);
     setRawTelemetry((prev) => ({
       ...prev,
       emergencyStop: true,
     }));
     setSelectedState("EMERGENCY");
+    setBrakingInProcess(true);
+    sendEmergencyCommand();
   };
 
-  // -------------------------------------------------------------
-  // E-STOP LATENCY
-  // -------------------------------------------------------------
+  useEffect(() => {
+    if (brakeApplied) setBrakingInProcess(false);
+  }, [brakeApplied]);
 
   const handleLatencyMeasured = (elapsedMs) => {
     log(
@@ -329,6 +309,7 @@ function App() {
       "Latency",
       `E-stop command latency ${elapsedMs} ms (limit ${LATENCY_LIMIT_MS} ms)`
     );
+
     setRawTelemetry((prev) => ({
       ...prev,
       estopLatencyMs: elapsedMs,
@@ -340,19 +321,31 @@ function App() {
     }
   };
 
-  // -------------------------------------------------------------
-  // HEARTBEAT LOSS
-  // -------------------------------------------------------------
-
   const handleHeartbeatLoss = () => {
     log("critical", "Heartbeat", "Heartbeat lost: emergency triggered");
     setRawTelemetry((prev) => ({ ...prev, emergencyStop: true }));
     setSelectedState("EMERGENCY");
   };
 
-  // -------------------------------------------------------------
-  // RENDER
-  // -------------------------------------------------------------
+  const handleSetGateDriver = (on) => {
+    if (on && (estopLatched || telemEmergency > 0)) {
+      log("warning", "Inverter", "Gate driver ON refused: emergency is latched");
+      return;
+    }
+
+    setGateRequested(on);
+    log("info", "Inverter", `Gate driver relay ${on ? "ON" : "OFF"} requested`);
+
+    if (typeof sendGateCommand === "function") {
+      sendGateCommand(on);
+    } else {
+      log(
+        "error",
+        "Inverter",
+        "Gate command not sent: sendGateCommand missing in useBmsSocket.js"
+      );
+    }
+  };
 
   if (page !== "main") {
     return (
@@ -375,7 +368,9 @@ function App() {
         ...telemetry,
         currentState: displayedState,
         communication,
-        emergencyCondition: estopLatched ? 5 : bmsData?.emergencyCondition ?? 0,
+        emergencyCondition: estopLatched
+          ? 5
+          : (bmsData?.emergencyCondition ?? 0),
       }}
       brakingInProcess={brakingInProcess}
       onEmergencyTrigger={handleEmergencyTrigger}
@@ -383,9 +378,12 @@ function App() {
       onLatencyMeasured={handleLatencyMeasured}
       onHeartbeatLoss={handleHeartbeatLoss}
       onSetChannel={sendChannelCommand}
+      onSetGateDriver={handleSetGateDriver}
+      gateRequested={gateRequested}
       sidebarData={sideData}
-      sensors={liveReadings}
-      sensorsSimulated={false}
+      sensors={sensors}
+      sensorsSimulated={sensorsSimulated}
+      onToggleSensor={handleToggleSensor}
       integrityVerdict={recorder.report?.verdict ?? "NO RUN"}
       onNavigate={setPage}
       events={events}
