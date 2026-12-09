@@ -1,271 +1,372 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { stripVTControlCharacters } from "node:util";
-import { WebSocketServer } from "ws";
+import { performance } from "node:perf_hooks";
+import { WebSocket, WebSocketServer } from "ws";
 
-const SERIAL_PORT = "COM5";
-const WS_PORT = 4000;
-const ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
-const DEBUG_RAW = true;
-const LV_TIMEOUT_MS = 6000;
+const serialPort = process.env.PILOT_PORT || "COM5";
+const wsPort = Number(process.env.PILOT_WS_PORT || 4000);
+const origins = new Set(["http://localhost:5173", "http://127.0.0.1:5173"]);
+const freshMs = 2000;
+const ackWaitMs = 3000;
+const record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const bool = (v) => typeof v === "boolean";
+const nonnegative = (v) => Number.isFinite(v) && v >= 0;
+const textList = (v) =>
+  Array.isArray(v) && v.every((x) => typeof x === "string");
+const own = (v, k) => Object.prototype.hasOwnProperty.call(v, k);
 
-const bmsState = {
-  packVoltage: 0,
-  packCurrent: 0,
-  maxCellVoltage: 0,
-  minCellVoltage: 0,
-  maxCellTemp: 0,
-  minCellTemp: 0,
-  bmsStatus: "NO DATA",
-  channelLiveOn: null,
-  soc: undefined,
-  faultFlags: [],
-};
-let gotData = false;
-
-const lvState = {};
-let lvSeen = false;
-let lvLastSeen = 0;
+// GUI field names are the serial protocol. Pilot sends only new readings.
+const rules = new Map();
+function fields(names, validate) {
+  for (const key of names.split(" ")) rules.set(key, validate);
+}
+fields(
+  "packVoltage packCurrent soc maxCellVoltage minCellVoltage maxCellTemp minCellTemp lvpackVoltage lvpackCurrent lvsoc lvmaxCellVoltage lvminCellVoltage lvmaxCellTemp lvminCellTemp hall1 hall2 lidar1 lidar2 pressure1 rtd1 rtd2 rtd3 rtd4 rtd5 rtd6",
+  Number.isFinite,
+);
+fields(
+  "hvEnabled maintenanceMode sdcClosed brakeRequested brakeApplied emergencyStop gateDriverOn channelLiveOn gateOnPermitted",
+  bool,
+);
+fields(
+  "bmsStatus lvBmsStatus propulsionStatus emergencyCause masterState",
+  (v) => typeof v === "string",
+);
+fields("faultFlags lvfaultFlags", textList);
+fields("emergencyCondition", (v) => Number.isInteger(v) && v >= 0 && v <= 5);
+fields("hvCurrentSafe", bool);
+fields(
+  "elecLatencyMs propulsionLatencyMs embeddedLatencyMs mechLatencyMs",
+  nonnegative,
+);
+fields(
+  "systemFaults",
+  (v) =>
+    Array.isArray(v) &&
+    v.every((f) => record(f) && typeof f.system === "string"),
+);
+const imuFields = new Set(
+  "ax ay az gx gy gz roll pitch yaw position velocity".split(" "),
+);
+fields(
+  "imu",
+  (v) =>
+    record(v) &&
+    Object.keys(v).length > 0 &&
+    Object.entries(v).every(([k, x]) => imuFields.has(k) && Number.isFinite(x)),
+);
+fields(
+  "communication",
+  (v) => record(v) && bool(v.telemetryToMaster) && bool(v.masterToPilot),
+);
+fields(
+  "subsystemAgeMs",
+  (v) =>
+    record(v) && Object.values(v).every((x) => x === null || nonnegative(x)),
+);
 
 const python = String.raw`
-import sys
-import threading
+import sys, threading
 import serial
-
-port_name = sys.argv[1]
 with serial.Serial(port=None, baudrate=115200, timeout=0.2, write_timeout=1) as esp:
-    esp.port = port_name
+    esp.port = sys.argv[1]
     esp.dtr = False
     esp.rts = False
     esp.open()
-    print("Serial open: " + port_name, file=sys.stderr, flush=True)
-    stopped = threading.Event()
-
+    stop = threading.Event()
     def write_commands():
         try:
             for line in sys.stdin.buffer:
-                command = line.strip()
-                if command in (b"on", b"off"):
-                    data = command + b"\r\n"
-                    if esp.write(data) != len(data):
-                        raise IOError("Incomplete serial write")
-                    print("Serial wrote: " + command.decode(), file=sys.stderr, flush=True)
+                if esp.write(line) != len(line):
+                    raise IOError("Incomplete Pilot write")
         finally:
-            stopped.set()
-
+            stop.set()
     threading.Thread(target=write_commands, daemon=True).start()
-    while not stopped.is_set():
-        data = esp.read(esp.in_waiting or 1)
-        if data:
-            sys.stdout.buffer.write(data)
+    print("SERIAL_OPEN", file=sys.stderr, flush=True)
+    while not stop.is_set():
+        chunk = esp.read(esp.in_waiting or 1)
+        if chunk:
+            sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
 `;
 
-const device = spawn("python", ["-u", "-c", python, SERIAL_PORT], {
-  stdio: ["pipe", "pipe", "inherit"],
-});
-
-device.on("error", (error) => {
-  console.error("Python startup failed:", error.message);
-  process.exit(1);
-});
-
-device.on("exit", (code) => {
-  console.error("Serial reader stopped.");
-  process.exit(code ?? 1);
-});
-
-device.stdin.on("error", (error) => {
-  console.error("Command pipe:", error.message);
-});
-
-const lines = createInterface({ input: device.stdout, crlfDelay: Infinity });
-
-const RE_GRP3 = /\[Grp3\]\s+TotalV=([\d.-]+)V\s+TotalI=([\d.-]+)A\s+TotalP=([\d.-]+)kW/;
-const RE_GRP4 = /\[Grp4\] SOC=([\d.]+)%/;
-const RE_GRP6 = /\[Grp6\]\s+status=0x([0-9A-Fa-f]+)\s+ChannelStatus=(ON|OFF)\s+\|\s+flags:\s+overI=(\d)\s+overT=(\d)\s+strErr=(\d)\s+overChg=(\d)\s+overDis=(\d)/;
-const RE_GRP7 = /\[Grp7\]\s+Cell1=([\d.]+)V\s+Cell2=([\d.]+)V\s+Cell3=([\d.]+)V/;
-
-const RE_PACK = /Pack:\s+([\d.-]+) V\s+([\d.-]+) A\s+SOC\s+([\d.-]+)/;
-const RE_CELLS = /Cells:\s+max\s+(\d+) mV.*min\s+(\d+) mV/;
-const RE_TEMP = /Temp:\s+max\s+(-?\d+) C\s+min\s+(-?\d+) C/;
-const RE_FAULT_NONE = /Faults: none/;
-const RE_FAULT_SET = /FAULT flags/;
-
-lines.on("line", (rawLine) => {
-  const line = stripVTControlCharacters(rawLine);
-  if (DEBUG_RAW) console.log("RAW:", JSON.stringify(line));
-  let changed = false;
-
-  // LV telemetry from Daly.
-  let match = RE_PACK.exec(line);
-  if (match) {
-    Object.assign(lvState, {
-      lvpackVoltage: parseFloat(match[1]),
-      lvpackCurrent: parseFloat(match[2]),
-      lvsoc: parseFloat(match[3]),
-    });
-
-    if (!lvState.lvBmsStatus || lvState.lvBmsStatus === "NO DATA") {
-      lvState.lvBmsStatus = "OK";
-      lvState.lvfaultFlags = [];
-    }
-
-    lvSeen = true;
-    lvLastSeen = Date.now();
-    changed = true;
-  }
-
-  match = RE_CELLS.exec(line);
-  if (match) {
-    lvState.lvmaxCellVoltage = +(parseInt(match[1], 10) / 1000).toFixed(3);
-    lvState.lvminCellVoltage = +(parseInt(match[2], 10) / 1000).toFixed(3);
-    changed = true;
-  }
-
-  match = RE_TEMP.exec(line);
-  if (match) {
-    lvState.lvmaxCellTemp = parseInt(match[1], 10);
-    lvState.lvminCellTemp = parseInt(match[2], 10);
-    changed = true;
-  }
-
-  if (RE_FAULT_NONE.test(line)) {
-    lvState.lvBmsStatus = "OK";
-    lvState.lvfaultFlags = [];
-    console.log("LV parsed:", JSON.stringify(lvState));
-    changed = true;
-  } else if (RE_FAULT_SET.test(line)) {
-    lvState.lvBmsStatus = "FAULT";
-    lvState.lvfaultFlags = ["BMS FAULT"];
-    console.log("LV parsed:", JSON.stringify(lvState));
-    changed = true;
-  }
-
-  // HV telemetry from TOPBMS.
-  match = RE_GRP3.exec(line);
-  if (match) {
-    bmsState.packVoltage = parseFloat(match[1]);
-    bmsState.packCurrent = parseFloat(match[2]);
-    gotData = true;
-    changed = true;
-  }
-
-  match = RE_GRP4.exec(line);
-  if (match) {
-    bmsState.soc = parseFloat(match[1]);
-    gotData = true;
-    changed = true;
-  }
-
-  match = RE_GRP6.exec(line);
-  if (match) {
-    const [, , channel, overI, overT, strErr, overChg, overDis] = match;
-    bmsState.channelLiveOn = channel === "ON";
-    bmsState.faultFlags = [
-      overI === "1" && "OVERCURRENT",
-      overT === "1" && "OVERTEMP",
-      strErr === "1" && "STRING ERROR",
-      overChg === "1" && "OVERCHARGE",
-      overDis === "1" && "OVERDISCHARGE",
-    ].filter(Boolean);
-    bmsState.bmsStatus = bmsState.faultFlags.length ? "FAULT" : "OK";
-    gotData = true;
-    changed = true;
-  }
-
-  match = RE_GRP7.exec(line);
-  if (match) {
-    const cells = [match[1], match[2], match[3]].map(parseFloat);
-    bmsState.maxCellVoltage = Math.max(...cells);
-    bmsState.minCellVoltage = Math.min(...cells);
-    gotData = true;
-    changed = true;
-  }
-
-  if (changed) broadcast();
-});
-
-setInterval(() => {
-  if (
-    lvSeen &&
-    Date.now() - lvLastSeen > LV_TIMEOUT_MS &&
-    lvState.lvBmsStatus !== "NO DATA"
-  ) {
-    Object.assign(lvState, {
-      lvBmsStatus: "NO DATA",
-      lvsoc: 0,
-      lvpackVoltage: 0,
-      lvpackCurrent: 0,
-      lvmaxCellVoltage: 0,
-      lvminCellVoltage: 0,
-      lvmaxCellTemp: 0,
-      lvminCellTemp: 0,
-      lvfaultFlags: [],
-    });
-    broadcast();
-  }
-}, 1000);
-
-const wss = new WebSocketServer({
+const server = new WebSocketServer({
   host: "127.0.0.1",
-  port: WS_PORT,
-  verifyClient: ({ origin }) => !origin || ALLOWED_ORIGINS.includes(origin),
+  port: wsPort,
+  maxPayload: 8192,
+  verifyClient: ({ origin }) => origins.has(origin),
+});
+let serialReady = false;
+let stopping = false;
+const seen = new Map();
+const pending = new Map();
+const recent = new Map();
+let stopInhibit = false;
+let sawStop = false;
+const offline = { telemetryToMaster: false, masterToPilot: false };
+let linkExpired = true;
+
+const child = spawn(
+  process.env.PILOT_PYTHON || "python",
+  ["-u", "-c", python, serialPort],
+  { stdio: ["pipe", "pipe", "pipe"] },
+);
+function shutdown(code) {
+  if (stopping) return;
+  stopping = true;
+  serialReady = false;
+  for (const client of server.clients) client.terminate();
+  child.stdin.end();
+  child.kill();
+  server.close();
+  process.exitCode = code;
+  clearInterval(timer);
+}
+child.on("error", (err) => {
+  console.error(err.message);
+  shutdown(1);
+});
+child.on("exit", (code) => {
+  if (!stopping) {
+    console.error("Pilot serial reader stopped");
+    shutdown(code || 1);
+  }
+});
+child.stdin.on("error", (err) => {
+  if (!stopping) {
+    console.error(err.message);
+    shutdown(1);
+  }
+});
+server.on("error", (err) => {
+  console.error(err.message);
+  shutdown(1);
+});
+server.on("listening", () =>
+  console.log("GUI WebSocket listening on port", wsPort),
+);
+createInterface({ input: child.stderr }).on("line", (line) => {
+  if (line === "SERIAL_OPEN") {
+    serialReady = true;
+    console.log("Pilot serial open:", serialPort);
+  } else console.error(line);
 });
 
-const snapshot = () => JSON.stringify({ ...bmsState, ...lvState });
-
-function broadcast() {
-  if (!gotData && !lvSeen) return;
-
-  const message = snapshot();
-  for (const client of wss.clients) {
-    if (client.readyState === 1) client.send(message);
+function emit(packet, client) {
+  const msg = JSON.stringify(packet);
+  for (const c of client ? [client] : server.clients)
+    if (c.readyState === WebSocket.OPEN) c.send(msg);
+}
+function fresh(key) {
+  const entry = seen.get(key);
+  return entry && performance.now() - entry.time < freshMs
+    ? entry.value
+    : undefined;
+}
+function gateAllowed() {
+  const comm = fresh("communication");
+  return (
+    !stopInhibit &&
+    comm?.telemetryToMaster &&
+    comm?.masterToPilot &&
+    fresh("gateOnPermitted") === true &&
+    fresh("emergencyStop") === false &&
+    fresh("emergencyCondition") === 0 &&
+    fresh("brakeRequested") === false &&
+    fresh("brakeApplied") === false
+  );
+}
+function acceptTelemetry(data) {
+  if (!record(data)) return;
+  const now = performance.now();
+  for (const key of [
+    "communication",
+    "gateOnPermitted",
+    "emergencyStop",
+    "emergencyCondition",
+    "brakeRequested",
+    "brakeApplied",
+  ]) {
+    if (!own(data, key)) continue;
+    if (rules.get(key)(data[key]))
+      seen.set(key, { value: data[key], time: now });
+    else seen.delete(key);
+  }
+  for (const key of batteryFields) {
+    if (own(data, key) && rules.get(key)(data[key]))
+      seen.set(key, { value: data[key], time: now });
+  }
+  if (own(data, "communication")) linkExpired = false;
+  if (
+    stopInhibit &&
+    (data.emergencyStop === true ||
+      data.brakeApplied === true ||
+      data.brakeRequested === true)
+  )
+    sawStop = true;
+  if (
+    sawStop &&
+    data.emergencyStop === false &&
+    data.emergencyCondition === 0 &&
+    data.brakeRequested === false &&
+    data.brakeApplied === false &&
+    data.gateOnPermitted === true
+  ) {
+    sawStop = false;
+    stopInhibit = false;
   }
 }
-
-wss.on("connection", (ws) => {
-  console.log(`Browser connected (${wss.clients.size} total)`);
-  if (gotData || lvSeen) ws.send(snapshot());
-
-  ws.on("close", () => {
-    console.log(`Browser disconnected (${wss.clients.size} total)`);
-  });
-
-  ws.on("message", (raw) => {
-    let message;
+function receiveAck(p) {
+  const item = pending.get(p.commandId);
+  if (p.reason !== undefined && typeof p.reason !== "string") return;
+  if (!item || p.source !== "MASTER" || p.command !== item.command) return;
+  if (!["RECEIVED", "EXECUTED", "REJECTED"].includes(p.status)) return;
+  if (p.status === "RECEIVED") {
+    if (item.received) return;
+    item.received = true;
+    item.deadline = performance.now() + 10000;
+  } else {
+    pending.delete(p.commandId);
+  }
+  emit(p);
+}
+createInterface({ input: child.stdout, crlfDelay: Infinity }).on(
+  "line",
+  (line) => {
+    const raw = line.trim();
+    if (!raw) return;
+    if (!raw.startsWith("{")) {
+      console.log("Pilot:", raw);
+      return;
+    }
+    let p;
     try {
-      message = JSON.parse(raw.toString());
+      p = JSON.parse(raw);
+    } catch {
+      console.warn("Invalid Pilot JSON");
+      return;
+    }
+    if (p?.v !== 2 || !record(p)) return;
+    if (p.type === "commandAck") {
+      receiveAck(p);
+      return;
+    }
+    if (p.type === "telemetry") {
+      if (!record(p.data)) return;
+      if (p.data.simulated !== true) acceptTelemetry(p.data);
+      // The viewer receives the whole record. Components consume only typed GUI fields.
+      const guiData = Object.fromEntries(
+        Object.entries(p.data).filter(([k, v]) => {
+          const validate = rules.get(k);
+          return validate && validate(v);
+        }),
+      );
+      emit({ ...p, guiData });
+    } else {
+      // Preserve future Pilot records for inspection without treating them as commands.
+      emit({ v: 2, type: "pilotRecord", record: p });
+    }
+  },
+);
+
+const commands = new Set(["ESTOP", "GATE_RELAY", "HVBMS_CHANNEL"]);
+const uuid =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+server.on("connection", (client) => {
+  emit(
+    {
+      v: 2,
+      type: "telemetry",
+      data: { communication: fresh("communication") ?? offline },
+    },
+    client,
+  );
+  client.on("error", (err) => console.warn("Browser connection:", err.message));
+  client.on("message", (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
     } catch {
       return;
     }
-
+    const { commandId, command, value } = record(msg) ? msg : {};
+    const reject = (reason) =>
+      emit({ v: 2, type: "commandError", commandId, command, reason }, client);
     if (
-      message?.type === "channel" &&
-      message.enabled === undefined &&
-      typeof message.channel === "boolean"
+      msg?.v !== 2 ||
+      msg.type !== "command" ||
+      !uuid.test(commandId) ||
+      !commands.has(command) ||
+      (command === "ESTOP" ? value !== undefined : !bool(value))
     ) {
-      message.enabled = message.channel;
-    }
-
-    let value;
-    if (message?.cmd === "channel") {
-      value = message.value;
-    } else if (message?.type === "channel" && typeof message.enabled === "boolean") {
-      value = message.enabled ? "on" : "off";
-    } else {
-      console.warn("Unsupported GUI message:", message);
+      reject("invalid_command");
       return;
     }
-
-    if (value !== "on" && value !== "off") {
-      console.warn("Invalid channel request:", message);
+    if (recent.has(commandId)) {
+      reject("duplicate_id");
       return;
     }
-
-    console.log("GUI requested:", value);
-    device.stdin.write(value + "\n");
+    if (!serialReady) {
+      reject("serial_unavailable");
+      return;
+    }
+    if (command === "GATE_RELAY" && value && !gateAllowed()) {
+      reject("gate_interlock");
+      return;
+    }
+    if (command === "ESTOP") {
+      stopInhibit = true;
+      sawStop = false;
+    }
+    const packet = { v: 2, type: "command", commandId, command, value };
+    recent.set(commandId, performance.now());
+    pending.set(commandId, {
+      command,
+      received: false,
+      deadline: performance.now() + ackWaitMs,
+    });
+    child.stdin.write(JSON.stringify(packet) + "\n");
+    console.log("Forwarded", command, value ?? "", commandId);
   });
 });
-
-console.log(`WebSocket bridge listening on ws://localhost:${WS_PORT}`);
+// Drop stale battery fields individually; refreshing SOC does not refresh voltage.
+const batteryFields = new Set(
+  (
+    "packVoltage packCurrent soc maxCellVoltage minCellVoltage maxCellTemp minCellTemp bmsStatus faultFlags channelLiveOn " +
+    "lvpackVoltage lvpackCurrent lvsoc lvmaxCellVoltage lvminCellVoltage lvmaxCellTemp lvminCellTemp lvBmsStatus lvfaultFlags"
+  ).split(" "),
+);
+const timer = setInterval(() => {
+  const expired = {};
+  for (const key of batteryFields) {
+    const entry = seen.get(key);
+    if (!entry || performance.now() - entry.time < 6000) continue;
+    seen.delete(key);
+    expired[key] = key.endsWith("Flags")
+      ? []
+      : key.endsWith("Status")
+        ? "NO DATA"
+        : null;
+  }
+  if (Object.keys(expired).length)
+    emit({ v: 2, type: "telemetry", data: expired });
+  if (!linkExpired && !fresh("communication")) {
+    linkExpired = true;
+    emit({ v: 2, type: "telemetry", data: { communication: offline } });
+  }
+  for (const [commandId, item] of pending) {
+    if (performance.now() < item.deadline) continue;
+    pending.delete(commandId);
+    emit({
+      v: 2,
+      type: "commandTimeout",
+      commandId,
+      command: item.command,
+      stage: item.received ? "EXECUTED" : "RECEIVED",
+    });
+  }
+  for (const [id, t] of recent)
+    if (performance.now() - t > 60000) recent.delete(id);
+}, 100);
+for (const signal of ["SIGINT", "SIGTERM"])
+  process.once(signal, () => shutdown(0));

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import ControlCenter from "./ControlCenter";
 import { useSystemState } from "./useSystemState";
 import { useBmsSocket } from "./useBmsSocket";
@@ -10,6 +10,7 @@ import "./theme.css";
 
 const LATENCY_LIMIT_MS = 100;
 const STALE_MS = 3000;
+const STREAM_WINDOW_MS = 2000;
 const LATENCY_KEYS = [
   "estopLatencyMs",
   "elecLatencyMs",
@@ -26,12 +27,30 @@ const TRACKED_SIGNALS = SENSOR_GROUPS.flatMap((group) =>
   )
 );
 
+function pruneRate(timestamps, now) {
+  const cutoff = now - STREAM_WINDOW_MS;
+  while (timestamps.length && timestamps[0] < cutoff) {
+    timestamps.shift();
+  }
+  return +(timestamps.length / (STREAM_WINDOW_MS / 1000)).toFixed(1);
+}
+
 function App() {
   const [selectedState, setSelectedState] = useState(null);
   const [brakingInProcess, setBrakingInProcess] = useState(false);
+
+  // E-stop pressed = Emergency Condition 5 (latched).
+  // Conditions 1-4 come from telemetry as bmsData.emergencyCondition.
   const [estopLatched, setEstopLatched] = useState(false);
+
+  // Inverter gate driver relay: what the operator last asked for
   const [gateRequested, setGateRequested] = useState(null);
+
+  // Clock for staleness checks and rolling sensor rates
   const [clockNow, setClockNow] = useState(Date.now);
+  const sensorTimesRef = useRef([]);
+  const hall1TimesRef = useRef([]);
+  const lastHall1T = useRef(null);
 
   // Observed min/max since run start (excluding invalid, stale, and simulated samples)
   const [extremaSinceMs, setExtremaSinceMs] = useState(Date.now);
@@ -42,23 +61,72 @@ function App() {
     return () => clearInterval(id);
   }, []);
 
+  // Event log (SR.8.1 / SR.8.5.2)
   const { events, log, clear: clearLog, downloadCsv } = useEventLog();
 
+  // -------------------------------------------------------------
+  // LIVE BMS & COMMAND CONNECTION
+  // -------------------------------------------------------------
   const {
     bmsData,
-    liveReadings,
-    heartbeats,
-    communication,
+    liveReadings = {},
+    commands = {},
+    records = [],
+    communication = {},
     brakeApplied,
-    lastPacketAt,
-    streamStats,
-    isCommLost,
+    connected,
     sendChannelCommand,
     sendEmergencyCommand,
     sendGateCommand,
-  } = useBmsSocket();
+  } = useBmsSocket((result) => {
+    const { command, commandId, status, value, latencyMs, reason } = result;
+    const detail = [
+      command,
+      typeof value === "boolean" ? (value ? "ON" : "OFF") : "",
+      status,
+      reason,
+      Number.isFinite(latencyMs) ? latencyMs.toFixed(1) + " ms RTT" : "",
+      "ID " + commandId,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    log(
+      ["REJECTED", "TIMEOUT", "NOT SENT", "UNCONFIRMED"].includes(status)
+        ? "error"
+        : "info",
+      "Command",
+      detail
+    );
+  });
 
+  // Data refresh rate from the bridge (SR.8.5.4: 2 Hz or faster)
   const dataRate = useDataRate(bmsData);
+
+  // Track sensor & Hall 1 arrival timestamps for stream rate display
+  useEffect(() => {
+    const now = Date.now();
+    if (Object.keys(liveReadings).length > 0) {
+      sensorTimesRef.current.push(now);
+    }
+    const h1 = liveReadings["Hall Sensor 1"];
+    if (h1 && h1.t !== lastHall1T.current) {
+      lastHall1T.current = h1.t;
+      hall1TimesRef.current.push(now);
+    }
+  }, [liveReadings]);
+
+  const isCommLost =
+    !connected ||
+    communication?.telemetryToMaster !== true ||
+    communication?.masterToPilot !== true ||
+    (typeof dataRate?.ageMs === "number" && dataRate.ageMs > STALE_MS);
+
+  const streamStats = {
+    overallHz: dataRate?.hz ?? 0,
+    sensorsHz: pruneRate(sensorTimesRef.current, clockNow),
+    hall1Hz: pruneRate(hall1TimesRef.current, clockNow),
+    ageMs: dataRate?.ageMs ?? null,
+  };
 
   // Accumulate observed min/max only from fresh, valid, live readings
   useEffect(() => {
@@ -99,14 +167,17 @@ function App() {
     setExtremaSinceMs(Date.now());
   };
 
+  // -------------------------------------------------------------
+  // INITIAL SYSTEM TELEMETRY
+  // -------------------------------------------------------------
   const [rawTelemetry, setRawTelemetry] = useState({
     emergencyStop: false,
-    hvEnabled: false,
+    hvEnabled: null,
     maintenanceMode: false,
-    sdcClosed: true,
-    ebsDeployed: false,
+    sdcClosed: null,
+    ebsDeployed: null,
 
-    // HV battery
+    // HV BMS DATA
     soc: 0,
     packVoltage: 0,
     packCurrent: 0,
@@ -116,9 +187,9 @@ function App() {
     minCellTemp: 0,
     bmsStatus: "NO DATA",
     faultFlags: [],
-    channelLiveOn: false,
+    channelLiveOn: null,
 
-    // LV battery
+    // LV BATTERY
     lvsoc: 0,
     lvpackVoltage: 0,
     lvpackCurrent: 0,
@@ -129,16 +200,21 @@ function App() {
     lvfaultFlags: [],
     lvBmsStatus: "NO DATA",
 
-    propulsionStatus: "ENABLED",
+    // PROPULSION
+    propulsionStatus: "NO DATA",
 
-    estopLatencyMs: 25,
-    elecLatencyMs: 20,
-    propulsionLatencyMs: 10,
-    embeddedLatencyMs: 50,
-    mechLatencyMs: 30,
+    // LATENCIES
+    estopLatencyMs: null,
+    elecLatencyMs: null,
+    propulsionLatencyMs: null,
+    embeddedLatencyMs: null,
+    mechLatencyMs: null,
+
+    // COMMUNICATION HEARTBEATS
+    links: [],
   });
 
-  // Hall 1 is reported in cm/s -> convert to m/s; mark stale on comm loss or age > 3 s.
+  // Hall 1 is reported in cm/s -> convert to m/s; mark stale on comm loss or age > 3 s
   const hall1Reading = liveReadings["Hall Sensor 1"];
   const hall1Stale =
     isCommLost ||
@@ -154,80 +230,82 @@ function App() {
     updatedAt: hall1Reading?.t ?? null,
   };
 
-  // Derive Diagnostics sidebar data from real liveReadings (no simulation).
-  const rtdTemps = [1, 2, 3, 4, 5, 6].map((i) => {
-    const r = liveReadings[`RTD Sensor ${i}`];
-    return !isCommLost && r && Number.isFinite(r.v) && clockNow - r.t <= STALE_MS
-      ? r.v
-      : null;
-  });
-  const hasLiveTemps = rtdTemps.some((v) => v !== null);
-
-  const imuX = liveReadings["IMU X"];
-  const imuY = liveReadings["IMU Y"];
-  const imuZ = liveReadings["IMU Z"];
-  const hasLiveImu =
-    !isCommLost &&
-    [imuX, imuY, imuZ].some(
-      (r) => r && Number.isFinite(r.v) && clockNow - r.t <= STALE_MS
-    );
-
-  const sideData = {
-    temps: hasLiveTemps ? rtdTemps : null,
-    imu:
-      hasLiveImu || !hall1Stale
+  const sensors = liveReadings;
+  const sideData = useMemo(() => {
+    const imu = {};
+    for (const [name, reading] of Object.entries(sensors)) {
+      if (name.startsWith("IMU ")) imu[name.slice(4)] = reading.v;
+    }
+    const hasImu =
+      Object.keys(imu).length > 0 || typeof measuredSpeed.mps === "number";
+    return {
+      temps: Array.from(
+        { length: 6 },
+        (_, i) => sensors["RTD Sensor " + (i + 1)]?.v ?? null
+      ),
+      imu: hasImu
         ? {
-            ax: imuX?.v ?? 0,
-            ay: imuY?.v ?? 0,
-            az: imuZ?.v ?? 0,
-            roll: 0,
-            pitch: 0,
-            yaw: 0,
-            velocity: measuredSpeed.mps ?? 0,
-            position: 0,
+            ...imu,
+            ax: imu.X ?? imu.ax ?? null,
+            ay: imu.Y ?? imu.ay ?? null,
+            az: imu.Z ?? imu.az ?? null,
+            velocity: measuredSpeed.mps ?? null,
           }
         : null,
-    tempsSimulated: false,
-    imuSimulated: false,
-  };
+      tempsSimulated: false,
+      imuSimulated: false,
+    };
+  }, [sensors, measuredSpeed.mps]);
 
   const [page, setPage] = useHashPage();
   const recorder = useSideRecorder(sideData, 1000);
 
-  const telemetry = useSystemState({
-    ...rawTelemetry,
-    ...bmsData,
-  });
+  // -------------------------------------------------------------
+  // MERGE BMS DATA
+  // -------------------------------------------------------------
+  const telemetry = useSystemState(
+    {
+      ...rawTelemetry,
+      ...bmsData,
+      emergencyStop: estopLatched || bmsData?.emergencyStop === true,
+      estopLatencyMs: commands?.ESTOP?.latencyMs ?? null,
+    },
+    liveReadings
+  );
 
   // Unified brake position label so SafetyStatusPanel and SystemStatus never conflict
   const unifiedEbsPosition =
     brakeApplied || bmsData?.ebsDeployed || rawTelemetry.ebsDeployed
       ? "Deployed"
-      : brakingInProcess
+      : brakingInProcess || bmsData?.brakeRequested
         ? "Deploying..."
-        : isCommLost || lastPacketAt === null
+        : isCommLost || !bmsData
           ? "Unknown (Stale)"
           : "Retracted";
 
-  const displayedState = telemetry.latencyFault
-    ? "EMERGENCY"
-    : selectedState !== null
-      ? selectedState
-      : telemetry.currentState;
+  const displayedState =
+    telemetry.currentState === "EMERGENCY"
+      ? "EMERGENCY"
+      : selectedState !== null
+        ? selectedState
+        : telemetry.currentState;
 
   const lastConfirmedStateRef = useRef("NO DATA");
-  if (!isCommLost && lastPacketAt !== null) {
+  if (!isCommLost && bmsData) {
     lastConfirmedStateRef.current = displayedState;
   }
   const lastConfirmedState = lastConfirmedStateRef.current;
 
+  // -------------------------------------------------------------
+  // EVENT LOGGING (SR.8.1 / SR.8.5.2)
+  // -------------------------------------------------------------
   const telemEmergency = Number(bmsData?.emergencyCondition) || 0;
 
-  // Per-sensor fault & recovery conditions (SR.8.1 / SR.8.5.2)
   const sensorFaultConditions = TRACKED_SIGNALS.map(({ name, slave }) => {
     const reading = liveReadings[name];
     const bounds = boundsFor(name);
-    const isStale = Boolean(reading) && (isCommLost || clockNow - reading.t > STALE_MS);
+    const isStale =
+      Boolean(reading) && (isCommLost || clockNow - reading.t > STALE_MS);
     const isInvalid = Boolean(reading) && !Number.isFinite(reading.v);
     const isOutOfRange =
       Boolean(reading) &&
@@ -285,8 +363,9 @@ function App() {
       active: brakingInProcess,
       severity: "warning",
       source: "Brakes",
-      cause: "Brake command sent, waiting for master acknowledgement",
-      clearedCause: "Brake applied (master acknowledged)",
+      cause: "E-stop requested, waiting for brake feedback",
+      clearedCause:
+        "Brake feedback wait ended; see command events and reported brake position",
     },
     {
       key: "hv-bms",
@@ -324,7 +403,7 @@ function App() {
     },
     {
       key: "telemetry-freshness",
-      active: isCommLost && lastPacketAt !== null,
+      active: isCommLost && Boolean(bmsData),
       severity: "error",
       source: "Telemetry",
       cause: `Telemetry stale (${streamStats.ageMs ?? "unknown"} ms) - readings marked stale; last confirmed state: ${lastConfirmedState}`,
@@ -333,8 +412,8 @@ function App() {
     ...sensorFaultConditions,
   ]);
 
+  // State changes
   const prevState = useRef(displayedState);
-
   useEffect(() => {
     if (prevState.current !== displayedState) {
       log("info", "State", `${prevState.current} -> ${displayedState}`);
@@ -342,20 +421,23 @@ function App() {
     }
   }, [displayedState, log]);
 
+  // -------------------------------------------------------------
+  // STATE BUTTON CLICK
+  // -------------------------------------------------------------
   const handleStateChange = (state) => {
     setRawTelemetry((prev) => {
       const next = { ...prev };
-
-      LATENCY_KEYS.forEach((key) => {
-        if (next[key] > LATENCY_LIMIT_MS) next[key] = 0;
+      LATENCY_KEYS.forEach((k) => {
+        if (next[k] > LATENCY_LIMIT_MS) next[k] = 0;
       });
-
       return next;
     });
-
     setSelectedState(state);
   };
 
+  // -------------------------------------------------------------
+  // EMERGENCY
+  // -------------------------------------------------------------
   const handleEmergencyTrigger = () => {
     setEstopLatched(true);
     setRawTelemetry((prev) => ({
@@ -363,49 +445,52 @@ function App() {
       emergencyStop: true,
     }));
     setSelectedState("EMERGENCY");
-    setBrakingInProcess(true);
-    sendEmergencyCommand();
+    setBrakingInProcess(sendEmergencyCommand());
   };
 
   useEffect(() => {
-    if (brakeApplied) setBrakingInProcess(false);
+    if (brakeApplied) {
+      setBrakingInProcess(false);
+    }
   }, [brakeApplied]);
 
-  const handleLatencyMeasured = (elapsedMs) => {
-    log(
-      elapsedMs > LATENCY_LIMIT_MS ? "critical" : "info",
-      "Latency",
-      `E-stop command latency ${elapsedMs} ms (limit ${LATENCY_LIMIT_MS} ms)`
-    );
-
-    setRawTelemetry((prev) => ({
-      ...prev,
-      estopLatencyMs: elapsedMs,
-      emergencyStop: elapsedMs > LATENCY_LIMIT_MS ? true : prev.emergencyStop,
-    }));
-
-    if (elapsedMs > LATENCY_LIMIT_MS) {
-      setSelectedState("EMERGENCY");
+  useEffect(() => {
+    if (
+      ["NOT SENT", "REJECTED", "TIMEOUT", "UNCONFIRMED"].includes(
+        commands?.ESTOP?.status
+      )
+    ) {
+      setBrakingInProcess(false);
     }
-  };
+  }, [commands?.ESTOP]);
 
-  const handleHeartbeatLoss = () => {
-    log("critical", "Heartbeat", "Heartbeat lost: emergency triggered");
-    setRawTelemetry((prev) => ({ ...prev, emergencyStop: true }));
-    setSelectedState("EMERGENCY");
-  };
+  const gateBlocked =
+    !communication?.telemetryToMaster ||
+    !communication?.masterToPilot ||
+    estopLatched ||
+    telemetry.currentState === "EMERGENCY" ||
+    bmsData?.gateOnPermitted !== true ||
+    bmsData?.brakeApplied !== false ||
+    bmsData?.brakeRequested !== false;
+
+  const effectivePropulsionStatus =
+    gateBlocked || unifiedEbsPosition !== "Retracted"
+      ? "DISABLED"
+      : telemetry.propulsionStatus || "NO DATA";
 
   const handleSetGateDriver = (on) => {
-    if (on && (estopLatched || telemEmergency > 0)) {
-      log("warning", "Inverter", "Gate driver ON refused: emergency is latched");
+    if (on && gateBlocked) {
+      log(
+        "warning",
+        "Inverter",
+        "Gate driver ON refused: permission, brake state, emergency or link interlock"
+      );
       return;
     }
 
-    setGateRequested(on);
     log("info", "Inverter", `Gate driver relay ${on ? "ON" : "OFF"} requested`);
-
     if (typeof sendGateCommand === "function") {
-      sendGateCommand(on);
+      if (sendGateCommand(on)) setGateRequested(on);
     } else {
       log(
         "error",
@@ -432,7 +517,11 @@ function App() {
         onResetExtrema={handleResetExtrema}
         commLost={isCommLost}
         measuredSpeed={measuredSpeed}
-        telemetry={telemetry}
+        telemetry={{
+          ...telemetry,
+          ebsPosition: unifiedEbsPosition,
+          propulsionStatus: effectivePropulsionStatus,
+        }}
       />
     );
   }
@@ -442,7 +531,12 @@ function App() {
       telemetryData={{
         ...telemetry,
         ebsPosition: unifiedEbsPosition,
-        links: heartbeats,
+        propulsionStatus: effectivePropulsionStatus,
+        propulsionLocked: gateBlocked,
+        commands,
+        records,
+        gateBlocked,
+        connected,
         currentState: displayedState,
         communication,
         emergencyCondition: estopLatched
@@ -456,13 +550,11 @@ function App() {
       brakingInProcess={brakingInProcess}
       onEmergencyTrigger={handleEmergencyTrigger}
       onStateChange={handleStateChange}
-      onLatencyMeasured={handleLatencyMeasured}
-      onHeartbeatLoss={handleHeartbeatLoss}
       onSetChannel={sendChannelCommand}
       onSetGateDriver={handleSetGateDriver}
       gateRequested={gateRequested}
       sidebarData={sideData}
-      sensors={liveReadings}
+      sensors={sensors}
       sensorsSimulated={false}
       integrityVerdict={recorder.report?.verdict ?? "NO RUN"}
       onNavigate={setPage}

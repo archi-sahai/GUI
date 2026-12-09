@@ -15,15 +15,25 @@ export function outside(value, { min, max }) {
 export function readSignals(packet = {}, t = Date.now()) {
   const readings = {};
   function add(name, ...values) {
-    const value = values.find((v) => v !== undefined && v !== null);
+    const value = values.find((v) => v !== undefined);
     if (value !== undefined) readings[name] = { v: value, t };
   }
   for (let i = 1; i <= 6; i++) {
-    add(`RTD Sensor ${i}`, packet.rtdTemps?.[i-1], packet[`rtd${i}`], packet[`rtdTemp${i}`]);
+    add(
+      `RTD Sensor ${i}`,
+      packet.rtdTemps?.[i - 1],
+      packet[`rtd${i}`],
+      packet[`rtdTemp${i}`],
+    );
   }
   for (let i = 1; i <= 2; i++) {
-    add(`LiDAR Sensor ${i}`, packet.lidarDistances?.[i-1], packet[`lidar${i}`],
-      packet[`lidarDistance${i}`], i === 1 ? packet.lidarDistance : undefined);
+    add(
+      `LiDAR Sensor ${i}`,
+      packet.lidarDistances?.[i - 1],
+      packet[`lidar${i}`],
+      packet[`lidarDistance${i}`],
+      i === 1 ? packet.lidarDistance : undefined,
+    );
     add(`Hall Sensor ${i}`, packet[`hall${i}`]);
   }
   for (const axis of AXES) add(`IMU ${axis}`, packet.imu?.[axis], packet[axis]);
@@ -42,7 +52,10 @@ export function boundsFor(signal) {
   if (signal === "Pressure Sensor 1") return BOUNDS.pressure;
 }
 
-export function checkCriticalSignals(packet = {}, readings = readSignals(packet)) {
+export function checkCriticalSignals(
+  packet = {},
+  readings = readSignals(packet),
+) {
   const violations = [];
   const warnings = [];
   for (const [signal, { v: value }] of Object.entries(readings)) {

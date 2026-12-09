@@ -8,8 +8,9 @@
 //   requestedOn : true | false | null
 //                 what the operator last asked for
 //   onSet       : (on: boolean) => void
-//   locked      : true while an emergency is latched. ON is blocked,
-//                 OFF always works.
+//   locked      : true while brakes are applied (normal or emergency).
+//                 ON is blocked, OFF always works.
+//   lockReasons : string[] shown under the buttons
 //
 // Shown inside the Propulsion panel, under the existing rows.
 // ---------------------------------------------------------------
@@ -19,6 +20,7 @@ export default function InverterControl({
   requestedOn = null,
   onSet,
   locked = false,
+  lockReasons = [],
 }) {
   const hasFeedback = typeof confirmedOn === "boolean";
   const shownOn = hasFeedback ? confirmedOn : requestedOn === true;
@@ -52,9 +54,9 @@ export default function InverterControl({
 
         <span className="flex gap-2">
           <button
-            onClick={() => onSet && onSet(true)}
+            onClick={() => !locked && onSet && onSet(true)}
             disabled={locked}
-            title={locked ? "Blocked while an emergency is latched" : "Switch gate driver relay ON"}
+            title={locked ? "Blocked while brakes are applied" : "Switch gate driver relay ON"}
             className={`px-4 py-1.5 rounded border font-bold transition-all ${
               shownOn
                 ? "bg-emerald-950/80 border-emerald-500 text-emerald-300 shadow-[0_0_10px_rgba(16,185,129,0.35)]"
@@ -76,6 +78,12 @@ export default function InverterControl({
           </button>
         </span>
       </div>
+
+      {locked && (
+        <div className="mt-2 font-mono text-[11px] font-bold text-amber-400">
+          DRIVE RELAY LOCKED OFF: {lockReasons.join("; ") || "brakes applied"}
+        </div>
+      )}
 
       <div className="flex items-center justify-between mt-2 font-mono text-[11px]">
         <span className="text-slate-500">GATE DRIVER STATE</span>

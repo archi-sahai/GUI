@@ -246,6 +246,8 @@ function broadcast() {
 // ---------------------------------------------------------------
 
 let demoChannelOn = false;
+let demoGateOn = false;
+let demoBrakeApplied = false;
 let demoTick = 0;
 
 function startDemo() {
@@ -298,6 +300,12 @@ Bun.serve({
       clients.add(ws);
       console.log(`[${ts()}] Browser connected (${clients.size} total)`);
 
+      // Demo only: a fresh page load starts with brakes released
+      if (DEMO) {
+        demoBrakeApplied = false;
+        bmsState.brakeApplied = false;
+      }
+
       if (gotData) {
         ws.send(JSON.stringify(bmsState));
       }
@@ -315,6 +323,52 @@ Bun.serve({
         msg = JSON.parse(raw);
       } catch {
         console.warn(`[${ts()}] Bad JSON from browser:`, raw);
+        return;
+      }
+
+      // -----------------------------------------------------------
+      // DRIVE (GATE DRIVER) RELAY. GUI sends { type: "gate", enabled }.
+      // Interlock: the relay is OFF whenever brakes are applied, so
+      // ON is refused while braking.
+      // -----------------------------------------------------------
+      if (msg.type === "gate" && typeof msg.enabled === "boolean") {
+        console.log(`[${ts()}] -> drive relay command: ${msg.enabled ? "on" : "off"}`);
+
+        if (DEMO) {
+          if (msg.enabled && demoBrakeApplied) {
+            console.log(`[${ts()}] DEMO: drive relay ON REFUSED (brakes applied)`);
+          } else {
+            demoGateOn = msg.enabled;
+            console.log(`[${ts()}] DEMO: drive relay is now ${demoGateOn ? "ON" : "OFF"}`);
+          }
+          bmsState.gateDriverOn = demoGateOn;
+          broadcast();
+        } else {
+          console.warn(
+            `[${ts()}] Drive relay command NOT forwarded: no ESP32 serial command is defined for it yet.`
+          );
+        }
+        return;
+      }
+
+      // -----------------------------------------------------------
+      // EMERGENCY / BRAKE COMMAND. GUI sends { type: "emergency" }.
+      // -----------------------------------------------------------
+      if (msg.type === "emergency") {
+        console.log(`[${ts()}] -> emergency brake command`);
+
+        if (DEMO) {
+          demoBrakeApplied = true;
+          demoGateOn = false; // interlock: relay OFF when brakes apply
+          bmsState.brakeApplied = true;
+          bmsState.gateDriverOn = false;
+          console.log(`[${ts()}] DEMO: brakes applied, drive relay forced OFF`);
+          broadcast();
+        } else {
+          console.warn(
+            `[${ts()}] Emergency command NOT forwarded: no ESP32 serial command is defined for it yet.`
+          );
+        }
         return;
       }
 

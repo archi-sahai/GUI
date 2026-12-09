@@ -11,9 +11,9 @@ import {
 import SafetyStatusPanel from "./SafetyStatusPanel";
 import { STATE_REQUIREMENTS } from "./stateRequirements";
 import EStopButton from "./EStopButton";
-import BatteryPanel from "./BatteryPanel";
-import LvBatteryPanel from "./LvBatteryPanel";
-import PropulsionPanel from "./PropulsionPanel";
+import BatteryPanel from "./Batterypanel";
+import LvBatteryPanel from "./LvBatterypanel";
+import PropulsionPanel from "./Propulsionpanel";
 import CommHeartbeatPanel from "./Commonheartbeatpanel";
 import ThemeToggle from "./ThemeToggle";
 import CommunicationStatus from "./CommunicationStatus";
@@ -23,7 +23,7 @@ import InverterControl from "./InverterControl";
 // ---------------------------------------------------------------
 // TOP NAV BAR
 // ---------------------------------------------------------------
-function TopNav({ isCommLost, streamStats }) {
+function TopNav({ connected, isCommLost, streamStats }) {
   const [now, setNow] = useState(new Date());
 
   useEffect(() => {
@@ -43,17 +43,32 @@ function TopNav({ isCommLost, streamStats }) {
   return (
     <div className="flex items-center justify-between bg-slate-900 border border-slate-800 rounded-xl px-5 py-3 mb-4">
       <div className="flex items-center gap-3">
-        <span className="font-mono text-sm tracking-wider text-slate-300">LoopMIT</span>
+        <span className="font-mono text-sm tracking-wider text-slate-300">
+          LoopMIT
+        </span>
       </div>
 
       <div className="flex flex-col items-center leading-none">
-        <span className="font-mono text-lg tracking-widest text-slate-100">{timeString}</span>
-        <span className="font-mono text-[11px] text-slate-500 mt-1">{dateString}</span>
+        <span className="font-mono text-lg tracking-widest text-slate-100">
+          {timeString}
+        </span>
+        <span className="font-mono text-[11px] text-slate-500 mt-1">
+          {dateString}
+        </span>
       </div>
 
       <div className="flex items-center gap-4">
         <div
           className={`flex items-center gap-1.5 text-xs font-mono ${
+            connected ? "text-emerald-400" : "text-slate-400"
+          }`}
+        >
+          <Wifi className="w-3.5 h-3.5" />
+          {connected ? "BRIDGE CONNECTED" : "BRIDGE OFFLINE"}
+        </div>
+
+        <div
+          className={`text-xs font-mono ${
             isCommLost
               ? "text-red-400"
               : overallHz >= 2
@@ -61,9 +76,9 @@ function TopNav({ isCommLost, streamStats }) {
                 : "text-amber-400"
           }`}
         >
-          <Wifi className="w-3.5 h-3.5" />
           {isCommLost ? "LINK STALE" : `LIVE · ${overallHz.toFixed(1)} Hz`}
         </div>
+
         <ThemeToggle />
       </div>
     </div>
@@ -103,7 +118,8 @@ function SystemStatus({
     }
   };
 
-  const activeRequirements = STATE_REQUIREMENTS[currentState.toUpperCase()] || [];
+  const activeRequirements =
+    STATE_REQUIREMENTS[currentState.toUpperCase()] || [];
 
   return (
     <div className="flex flex-col justify-between h-full pt-1">
@@ -143,15 +159,25 @@ function SystemStatus({
 
       <div className="mt-4 pt-2.5 border-t border-slate-800/80 flex flex-col gap-1.5">
         {activeRequirements.map((req) => {
-          const isMet = req.check({ sdcStatus, ebsPosition, hvcContactors, hvCurrentSafe });
+          const isMet = req.check({
+            sdcStatus,
+            ebsPosition,
+            hvcContactors,
+            hvCurrentSafe,
+          });
           return (
-            <div key={req.text} className="flex items-center gap-2 text-xs font-mono">
+            <div
+              key={req.text}
+              className="flex items-center gap-2 text-xs font-mono"
+            >
               <span
                 className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
                   isMet ? "bg-emerald-400" : "bg-red-500"
                 }`}
               />
-              <span className={isMet ? "text-slate-400" : "text-red-400"}>{req.text}</span>
+              <span className={isMet ? "text-slate-400" : "text-red-400"}>
+                {req.text}
+              </span>
             </div>
           );
         })}
@@ -183,7 +209,9 @@ function Panel({ title, span = 4, height = "h-auto", children }) {
         {children ? (
           children
         ) : (
-          <div className="text-slate-600 text-xs font-mono">// widget goes here</div>
+          <div className="text-slate-600 text-xs font-mono">
+            // widget goes here
+          </div>
         )}
       </div>
     </div>
@@ -205,8 +233,13 @@ export default function ControlCenter({
   integrityVerdict,
   onNavigate,
   sensors,
+  sensorsSimulated,
+  onToggleSensor,
   brakingInProcess,
   events,
+  onClearLog,
+  onDownloadLog,
+  dataRate,
   onSetGateDriver,
   gateRequested,
 }) {
@@ -214,11 +247,11 @@ export default function ControlCenter({
     ? sidebarData.temps.filter((v) => typeof v === "number" && Number.isFinite(v))
     : [];
   const maxTemp = validTemps.length ? Math.max(...validTemps) : null;
-  const velocity = measuredSpeed?.mps;
+  const velocity = measuredSpeed?.mps ?? sidebarData?.imu?.velocity;
 
   const eventList = Array.isArray(events) ? events : [];
   const recentCritical = eventList.some(
-    (e) => e.severity === "critical" && Date.now() - e.t < 5 * 60 * 1000
+    (e) => e.severity === "critical" && Date.now() - e.t < 5 * 60 * 1000,
   );
   const verdictColor = {
     PASS: "text-emerald-400",
@@ -227,10 +260,17 @@ export default function ControlCenter({
   };
 
   const telemetry = telemetryData || {};
+  const gateLocked = Boolean(
+    telemetry.gateBlocked || telemetry.propulsionLocked,
+  );
 
   return (
     <div className="min-h-screen w-full bg-slate-950 text-slate-100 p-4">
-      <TopNav isCommLost={isCommLost} streamStats={streamStats} />
+      <TopNav
+        connected={telemetry.connected}
+        isCommLost={isCommLost}
+        streamStats={streamStats}
+      />
 
       <div className="grid grid-cols-12 gap-4">
         {/* System status panel */}
@@ -250,6 +290,7 @@ export default function ControlCenter({
         <Panel title="Emergency control & Speed" span={4}>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 h-full items-center">
             <EStopButton
+              result={telemetry.commands?.ESTOP}
               onTrigger={onEmergencyTrigger}
               currentState={telemetry?.currentState}
               onLatencyMeasured={onLatencyMeasured}
@@ -282,14 +323,18 @@ export default function ControlCenter({
 
               <div className="my-2">
                 <div className="font-mono text-3xl font-bold tracking-tight text-slate-100">
-                  {measuredSpeed?.mps !== null && measuredSpeed?.mps !== undefined
+                  {measuredSpeed?.mps !== null &&
+                  measuredSpeed?.mps !== undefined
                     ? measuredSpeed.mps.toFixed(2)
                     : "--"}
-                  <span className="text-sm font-normal text-slate-400 ml-1">m/s</span>
+                  <span className="text-sm font-normal text-slate-400 ml-1">
+                    m/s
+                  </span>
                 </div>
                 <div className="font-mono text-[11px] text-slate-500 mt-0.5">
                   Hall 1:{" "}
-                  {measuredSpeed?.rawCmps !== null && measuredSpeed?.rawCmps !== undefined
+                  {measuredSpeed?.rawCmps !== null &&
+                  measuredSpeed?.rawCmps !== undefined
                     ? `${measuredSpeed.rawCmps.toFixed(0)} cm/s`
                     : "--"}
                 </div>
@@ -325,20 +370,26 @@ export default function ControlCenter({
           <LvBatteryPanel telemetryData={telemetry} />
         </Panel>
 
-        {/* Right column beside the HV and LV batteries */}
+        {/* Propulsion panel */}
         <div className="col-span-12 md:col-span-4 flex flex-col gap-4">
           <Panel title="Propulsion">
             <PropulsionPanel telemetryData={telemetry} />
-
             <InverterControl
               confirmedOn={telemetry?.gateDriverOn}
               requestedOn={gateRequested}
               onSet={onSetGateDriver}
-              locked={Number(telemetry?.emergencyCondition) > 0}
+              locked={gateLocked}
             />
+            {gateLocked && (
+              <div className="mt-2 font-mono text-[11px] text-amber-300">
+                Propulsion disabled — EBS:{" "}
+                <strong>{telemetry?.ebsPosition || "Locked"}</strong>
+              </div>
+            )}
           </Panel>
 
-          <Panel title="Communication & Heartbeat">
+          {/* Communication panel */}
+          <Panel title="Communication & Heartbeat" span={4}>
             <CommHeartbeatPanel
               links={telemetry?.links}
               systemFaults={telemetry?.systemFaults}
@@ -347,13 +398,52 @@ export default function ControlCenter({
           </Panel>
         </div>
 
-        {/* Sensors use the full row below the batteries */}
+        {/* Sensor panel */}
         <Panel title="Sensors" span={12}>
           <SensorPanel
             sensors={sensors}
+            simulated={sensorsSimulated}
+            onToggleSim={onToggleSensor}
             commLost={isCommLost}
             streamStats={streamStats}
           />
+        </Panel>
+
+        {/* Command feedback panel */}
+        <Panel title="Command feedback" span={12}>
+          <div className="grid gap-3 md:grid-cols-3">
+            {["ESTOP", "GATE_RELAY", "HVBMS_CHANNEL"].map((name) => {
+              const r = telemetry.commands?.[name];
+              return (
+                <div key={name} className="font-mono text-sm">
+                  <strong>{name}</strong>
+                  <p>
+                    {typeof r?.value === "boolean"
+                      ? r.value
+                        ? "ON · "
+                        : "OFF · "
+                      : ""}
+                    {r?.status ?? "No request"} {r?.reason}
+                  </p>
+                  {Number.isFinite(r?.latencyMs) && (
+                    <p
+                      className={
+                        r.latencyMs < 100 ? "text-emerald-400" : "text-red-400"
+                      }
+                    >
+                      Master receipt RTT: {r.latencyMs.toFixed(1)} ms
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <details className="mt-3">
+            <summary>Incoming Pilot and command records (latest 100)</summary>
+            <pre className="max-h-64 overflow-auto text-xs">
+              {telemetry.records?.map((x) => JSON.stringify(x)).join("\n")}
+            </pre>
+          </details>
         </Panel>
 
         {/* Diagnostics: each button opens a full page with a way back */}
@@ -399,7 +489,9 @@ export default function ControlCenter({
                 label: "IMU",
                 Icon: Navigation,
                 summary:
-                  typeof velocity === "number" ? `${velocity.toFixed(2)} m/s` : "NO DATA",
+                  typeof velocity === "number"
+                    ? `${velocity.toFixed(2)} m/s`
+                    : "NO DATA",
                 color: "text-slate-300",
               },
               {
@@ -419,8 +511,12 @@ export default function ControlCenter({
               >
                 <Icon className="w-8 h-8 text-cyan-400 flex-shrink-0" />
                 <span className="flex flex-col gap-1">
-                  <span className="font-mono text-base text-slate-100">{label}</span>
-                  <span className={`font-mono text-xs ${color}`}>{summary}</span>
+                  <span className="font-mono text-base text-slate-100">
+                    {label}
+                  </span>
+                  <span className={`font-mono text-xs ${color}`}>
+                    {summary}
+                  </span>
                 </span>
               </button>
             ))}
